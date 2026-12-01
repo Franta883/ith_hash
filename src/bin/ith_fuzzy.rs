@@ -1,7 +1,8 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 const BASE64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const MAX_SIGNATURE_LEN: usize = 64;
@@ -10,6 +11,119 @@ const STREAM_BUF_SIZE: usize = 64 * 1024;
 const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_RED: &str = "\x1b[31m";
+
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(unix)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_NONBLOCK: i32 = 0x0004;
+
+// O_NOFOLLOW / O_CLOEXEC are re-applied at open() time so a symlink swapped in
+// between the lstat check and the open (TOCTOU) cannot be followed.
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: i32 = 0x01000000;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+const O_CLOEXEC: i32 = 0x00100000;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
+/// plus Unicode bidi-override / format characters as `\u{NNNN}`, so attacker-controlled
+/// file names cannot inject ANSI escape sequences or visually reorder output.
+fn sanitize_display(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if (0x00..=0x1F).contains(&code) || (0x7F..=0x9F).contains(&code) {
+            let _ = write!(&mut out, "\\x{:02x}", code);
+        } else if matches!(
+            code,
+            0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        ) {
+            let _ = write!(&mut out, "\\u{{{:04x}}}", code);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Renders an untrusted filesystem path for console output.
+fn sanitize_path(path: &Path) -> String {
+    sanitize_display(&path.to_string_lossy())
+}
+
+/// Opens a path only if it is a regular file, refusing symlinks and special files.
+/// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
+/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection), not only by the
+/// preceding `lstat`, so a symlink swapped in between the two cannot be followed.
+/// `O_NONBLOCK` also keeps a FIFO or device from blocking the open indefinitely.
+fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
+    let sym_meta = std::fs::symlink_metadata(file_path)?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to follow symlink",
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target is not a regular file",
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Never block indefinitely if a FIFO is swapped in between stat and open,
+        // and never follow a symlink swapped in at the same moment.
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself instead of following it; rejected below.
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(file_path)?;
+    let meta = file.metadata()?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to follow reparse point / symlink",
+            ));
+        }
+    }
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target descriptor is not a regular file",
+        ));
+    }
+    Ok(file)
+}
 
 // Compile-time SplitMix64 generator using a "nothing-up-my-sleeve" golden ratio seed.
 // Guarantees 256 unique, unbiased, high-entropy 64-bit integers.
@@ -95,7 +209,9 @@ impl ChunkState {
 }
 
 pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
-    let file = File::open(file_path)?;
+    // Read directly from the descriptor: wrapping it in a second 64 KiB BufReader
+    // only duplicated every byte through an extra copy.
+    let mut file = open_regular_file_no_follow(file_path.as_ref())?;
     let file_size = file.metadata()?.len();
 
     if file_size == 0 {
@@ -123,11 +239,10 @@ pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
     let mut state_2b = ChunkState::new();
     let mut rolling_hash = 0u64;
 
-    let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, file);
     let mut buf = [0u8; STREAM_BUF_SIZE];
 
     loop {
-        let bytes_read = reader.read(&mut buf)?;
+        let bytes_read = file.read(&mut buf)?;
         if bytes_read == 0 {
             break;
         }
@@ -215,6 +330,12 @@ fn normalized_similarity(s1: &str, s2: &str) -> f64 {
 }
 
 pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
+    // Bound input size before splitting so hostile input cannot exhaust memory.
+    const MAX_HASH_INPUT_LEN: usize = 4096;
+    if h1.len() > MAX_HASH_INPUT_LEN || h2.len() > MAX_HASH_INPUT_LEN {
+        return 0.0;
+    }
+
     let p1: Vec<&str> = h1.split(':').collect();
     let p2: Vec<&str> = h2.split(':').collect();
     if p1.len() < 4 || p2.len() < 4 {
@@ -233,11 +354,11 @@ pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
     // Align both chunk signatures AND entropy anchors to the exact same block scale
     let (s1, s2, e1_opt, e2_opt) = if b1 == b2 {
         (p1[1], p2[1], Some(p1[3]), Some(p2[3]))
-    } else if b1 == b2 * 2 {
+    } else if b2.checked_mul(2) == Some(b1) {
         // b1 matches 2 * b2: compare h1's scale-b against h2's scale-2b
         let e2 = p2.get(4).copied();
         (p1[1], p2[2], Some(p1[3]), e2)
-    } else if b2 == b1 * 2 {
+    } else if b1.checked_mul(2) == Some(b2) {
         // b2 matches 2 * b1: compare h1's scale-2b against h2's scale-b
         let e1 = p1.get(4).copied();
         (p1[2], p2[1], e1, Some(p2[3]))
@@ -258,23 +379,35 @@ pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
+    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    if raw_args.is_empty() {
         println!("--- ITH-Fuzzy: CTPS Fuzzy Hashing Tool ---");
         println!("Generation:  ith_fuzzy <file_path>");
         println!("Comparison:  ith_fuzzy /compare <hash_1> <hash_2>");
         return;
     }
 
-    if args[1] == "/compare" || args[1] == "--compare" {
-        if args.len() < 4 {
+    let is_compare = raw_args[0]
+        .to_str()
+        .is_some_and(|s| s == "/compare" || s == "--compare");
+    if is_compare {
+        if raw_args.len() < 3 {
             eprintln!(
                 "{}Error: Two target hashes are required for comparison.{}",
                 COLOR_RED, COLOR_RESET
             );
             std::process::exit(1);
         }
-        let score = compare_ctps_hashes(&args[2], &args[3]);
+        // A hash string is ASCII by construction; anything else can never match.
+        let (Some(h1), Some(h2)) = (raw_args[1].to_str(), raw_args[2].to_str()) else {
+            eprintln!(
+                "{}Error: Hash arguments must be valid UTF-8.{}",
+                COLOR_RED, COLOR_RESET
+            );
+            std::process::exit(1);
+        };
+        let score = compare_ctps_hashes(h1, h2);
         if score > 50.0 {
             println!(
                 "{}Similarity Score: {:.2}% [MATCH]{}",
@@ -289,15 +422,28 @@ fn main() {
         return;
     }
 
-    let raw_path = args[1..].join(" ");
-    let file_path = raw_path.trim_matches('"');
+    // Re-join unquoted multi-word paths, never requiring the path itself to be UTF-8.
+    let mut raw_path = OsString::new();
+    for (i, part) in raw_args.iter().enumerate() {
+        if i > 0 {
+            raw_path.push(" ");
+        }
+        raw_path.push(part);
+    }
+    let file_path: PathBuf = match raw_path.to_str() {
+        Some(s) => PathBuf::from(s.trim_matches('"')),
+        None => PathBuf::from(&raw_path),
+    };
 
-    match get_ctps_fuzzy_hash(file_path) {
+    match get_ctps_fuzzy_hash(&file_path) {
         Ok(hash) => println!("{}", hash),
         Err(e) => {
             eprintln!(
                 "{}Error reading target file '{}': {}{}",
-                COLOR_RED, file_path, e, COLOR_RESET
+                COLOR_RED,
+                sanitize_path(&file_path),
+                sanitize_display(&e.to_string()),
+                COLOR_RESET
             );
             std::process::exit(1);
         }

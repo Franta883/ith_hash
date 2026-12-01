@@ -1,16 +1,137 @@
 use std::env;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 const STATE_WORDS: usize = 25; // 1600 bits total state (25 * 64-bit words)
 const CHUNK_SIZE_1MB: usize = 1_048_576; // 1 MB fixed leaf chunk size
+const MAX_WORKER_THREADS: usize = 32;
+
+const DOMAIN_LEAF: u8 = 0x00;
+const DOMAIN_INTERNAL_PAIR: u8 = 0x01;
+const DOMAIN_INTERNAL_ODD: u8 = 0x02;
+const DOMAIN_ROOT_FINAL: u8 = 0x03;
 
 const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_RED: &str = "\x1b[31m";
+
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(unix)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_NONBLOCK: i32 = 0x0004;
+
+// O_NOFOLLOW / O_CLOEXEC are re-applied at open() time so a symlink cannot be
+// swapped in between the lstat check and the open (TOCTOU).
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: i32 = 0x01000000;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+const O_CLOEXEC: i32 = 0x00100000;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
+/// plus Unicode bidi-override / format characters as `\u{NNNN}`, so attacker-controlled
+/// file names cannot inject ANSI escape sequences or visually reorder surrounding output.
+fn sanitize_display(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if (0x00..=0x1F).contains(&code) || (0x7F..=0x9F).contains(&code) {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "\\x{:02x}", code);
+        } else if matches!(
+            code,
+            0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        ) {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "\\u{{{:04x}}}", code);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Renders an untrusted filesystem path for console output.
+fn sanitize_path(path: &Path) -> String {
+    sanitize_display(&path.to_string_lossy())
+}
+
+/// Opens a path only if it is a regular file, refusing symlinks and special files.
+/// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
+/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection) rather than only by
+/// the preceding `lstat`, so a symlink swapped in between the two cannot be followed.
+/// `O_NONBLOCK` prevents an indefinite hang if a FIFO is swapped in, and the opened
+/// descriptor is re-validated before any byte is read.
+fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
+    let sym_meta = fs::symlink_metadata(file_path)?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Refusing to follow symlink",
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Target is not a regular file",
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself instead of following it; rejected below.
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(file_path)?;
+    let meta = file.metadata()?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Refusing to follow reparse point / symlink",
+            ));
+        }
+    }
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Target descriptor is not a regular file",
+        ));
+    }
+    Ok(file)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SpongeConfig {
@@ -42,15 +163,16 @@ impl SpongeConfig {
 // ========================================================================
 //  Core Permutation Matrix f (v2.1.0 Architecture)
 // ========================================================================
-fn permute_state(state: &mut [u64; STATE_WORDS]) {
-    let rho_constants: [u32; 25] = [
-        0,  1,  62, 28, 27,
-        36, 44, 6,  55, 20,
-        3,  10, 43, 25, 39,
-        41, 45, 15, 21, 8,
-        18, 2,  61, 56, 14,
-    ];
+/// Keccak rho rotation offsets in the state index order used below.
+const RHO_CONSTANTS: [u32; 25] = [
+    0,  1,  62, 28, 27,
+    36, 44, 6,  55, 20,
+    3,  10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2,  61, 56, 14,
+];
 
+fn permute_state(state: &mut [u64; STATE_WORDS]) {
     for round in 1..=24u32 {
         // 1. Bijective Theta Layer
         let mut c_parity = [0u64; 5];
@@ -64,11 +186,15 @@ fn permute_state(state: &mut [u64; STATE_WORDS]) {
             }
         }
 
-        // 2. Rho Diffusion & Pi Shuffle Layer
+        // 2. Rho Diffusion & 2D Keccak Pi Shuffle Layer: (x, y) -> (y, (2x + 3y) % 5)
         let mut advanced_state = [0u64; STATE_WORDS];
         for i in 0..STATE_WORDS {
-            let target_index = (i * 7) % STATE_WORDS;
-            advanced_state[target_index] = state[i].rotate_left(rho_constants[i]);
+            let x = i % 5;
+            let y = i / 5;
+            let new_x = y;
+            let new_y = (2 * x + 3 * y) % 5;
+            let target_index = new_x + 5 * new_y;
+            advanced_state[target_index] = state[i].rotate_left(RHO_CONSTANTS[i]);
         }
         *state = advanced_state;
 
@@ -106,86 +232,37 @@ fn absorb_block(state: &mut [u64; STATE_WORDS], block: &[u8], rate_words: usize)
     permute_state(state);
 }
 
-fn sponge_hash(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32] {
-    let mut state: [u64; STATE_WORDS] = [0; STATE_WORDS];
-    let block_size = config.block_size_bytes;
-    let rate_words = config.rate_words;
+/// Largest supported sponge block (the standard profile: 9 rate words).
+const MAX_BLOCK_BYTES: usize = 72;
 
-    let mut data_idx = 0;
-    let mut is_first_block = true;
+/// Capacity floor, in bits: the rate may never grow so far that the state keeps less than
+/// this much capacity. `MAX_BLOCK_BYTES` already implies it (9 rate words of 25), but stating
+/// the invariant here means a future profile — or a hand-built `SpongeConfig` — cannot
+/// silently weaken the sponge.
+const MIN_CAPACITY_BITS: usize = 1024;
+const MAX_RATE_WORDS: usize = STATE_WORDS - MIN_CAPACITY_BITS / 64;
 
-    loop {
-        let mut block_data = vec![0u8; block_size];
-        let mut b_len = 0;
-
-        if is_first_block {
-            block_data[0] = prefix; // Domain separation byte (0x00 or 0x01)
-            b_len += 1;
-            is_first_block = false;
-        }
-
-        while b_len < block_size && data_idx < payload.len() {
-            block_data[b_len] = payload[data_idx];
-            b_len += 1;
-            data_idx += 1;
-        }
-
-        // Full intermediate block
-        if b_len == block_size && data_idx < payload.len() {
-            absorb_block(&mut state, &block_data, rate_words);
-        } else {
-            // Final block(s) with pad10*1 padding
-            let mut padded_block = vec![0u8; block_size];
-            padded_block[..b_len].copy_from_slice(&block_data[..b_len]);
-            padded_block[b_len] |= 0x01;
-
-            if b_len < block_size - 1 {
-                padded_block[block_size - 1] |= 0x80;
-                absorb_block(&mut state, &padded_block, rate_words);
-            } else {
-                // b_len == block_size - 1 or b_len == block_size (Wait: if b_len == block_size, we need a new block)
-                absorb_block(&mut state, &padded_block, rate_words);
-                let mut final_block = vec![0u8; block_size];
-                final_block[block_size - 1] |= 0x80;
-                absorb_block(&mut state, &final_block, rate_words);
-            }
-            break;
-        }
-    }
-
-    // Squeeze 32 bytes (256 bits) respecting the rate limit
-    let mut out = [0u8; 32];
-    let mut bytes_squeezed = 0;
-
-    while bytes_squeezed < 32 {
-        for i in 0..rate_words {
-            if bytes_squeezed >= 32 {
-                break;
-            }
-            let word_bytes = state[i].to_le_bytes();
-            let copy_len = std::cmp::min(8, 32 - bytes_squeezed);
-            out[bytes_squeezed..bytes_squeezed + copy_len].copy_from_slice(&word_bytes[..copy_len]);
-            bytes_squeezed += copy_len;
-        }
-        if bytes_squeezed < 32 {
-            permute_state(&mut state);
-        }
-    }
-
-    out
-}
-
-// Note: Handles exact boundary when b_len == block_size at the end of payload
+// Handles exact boundary when b_len == block_size at the end of payload
 fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32] {
     let mut state: [u64; STATE_WORDS] = [0; STATE_WORDS];
-    let block_size = config.block_size_bytes;
-    let rate_words = config.rate_words;
+    // Clamp so a caller-constructed SpongeConfig can never index out of bounds.
+    debug_assert!(
+        config.capacity_bits >= MIN_CAPACITY_BITS,
+        "SpongeConfig capacity is below the {MIN_CAPACITY_BITS}-bit floor"
+    );
+    let block_size = config.block_size_bytes.clamp(8, MAX_BLOCK_BYTES);
+    let rate_words = config
+        .rate_words
+        .min(block_size / 8)
+        .min(MAX_RATE_WORDS);
 
     let mut data_idx = 0;
     let mut is_first_block = true;
 
     loop {
-        let mut block_data = vec![0u8; block_size];
+        // Hot path: the block buffer must live on the stack. A heap allocation per
+        // absorbed block made leaf hashing allocation-bound.
+        let mut block_data = [0u8; MAX_BLOCK_BYTES];
         let mut b_len = 0;
 
         if is_first_block {
@@ -202,19 +279,19 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
 
         if b_len == block_size {
             // Absorb full rate block; loop continues to either read more payload or pad an empty block
-            absorb_block(&mut state, &block_data, rate_words);
+            absorb_block(&mut state, &block_data[..block_size], rate_words);
         } else {
             // b_len is strictly less than block_size, safe to place 0x01 padding bit
             block_data[b_len] |= 0x01;
 
             if b_len < block_size - 1 {
                 block_data[block_size - 1] |= 0x80;
-                absorb_block(&mut state, &block_data, rate_words);
+                absorb_block(&mut state, &block_data[..block_size], rate_words);
             } else {
-                absorb_block(&mut state, &block_data, rate_words);
-                let mut final_block = vec![0u8; block_size];
+                absorb_block(&mut state, &block_data[..block_size], rate_words);
+                let mut final_block = [0u8; MAX_BLOCK_BYTES];
                 final_block[block_size - 1] |= 0x80;
-                absorb_block(&mut state, &final_block, rate_words);
+                absorb_block(&mut state, &final_block[..block_size], rate_words);
             }
             break;
         }
@@ -242,9 +319,8 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
     out
 }
 
-// Low-level internal raw block ingestion hash engine (Domain Prefix 0x01)
+// Low-level internal pairwise node hash (Domain Prefix 0x01)
 fn hash_internal_node(
-    prefix: u8,
     data1: &[u8; 32],
     data2: &[u8; 32],
     config: SpongeConfig,
@@ -252,76 +328,206 @@ fn hash_internal_node(
     let mut combined = [0u8; 64];
     combined[..32].copy_from_slice(data1);
     combined[32..64].copy_from_slice(data2);
-    hash_with_domain(prefix, &combined, config)
+    hash_with_domain(DOMAIN_INTERNAL_PAIR, &combined, config)
+}
+
+// Odd singleton promotion hash without self-duplication (Domain Prefix 0x02)
+fn hash_odd_node(data: &[u8; 32], config: SpongeConfig) -> [u8; 32] {
+    hash_with_domain(DOMAIN_INTERNAL_ODD, data, config)
 }
 
 // Ingests raw leaf chunks data using domain prefix separation 0x00
 fn hash_leaf_chunk(data: &[u8], config: SpongeConfig) -> [u8; 32] {
-    hash_with_domain(0x00, data, config)
+    hash_with_domain(DOMAIN_LEAF, data, config)
+}
+
+// Finalizes root hash by binding exact file_size and total_chunks (Domain Prefix 0x03)
+fn finalize_root_hash(
+    tree_root: &[u8; 32],
+    file_size: u64,
+    total_chunks: u64,
+    config: SpongeConfig,
+) -> [u8; 32] {
+    let mut payload = [0u8; 48];
+    payload[..32].copy_from_slice(tree_root);
+    payload[32..40].copy_from_slice(&file_size.to_le_bytes());
+    payload[40..48].copy_from_slice(&total_chunks.to_le_bytes());
+    hash_with_domain(DOMAIN_ROOT_FINAL, &payload, config)
+}
+
+// Reads an exact slice via positioned I/O, propagating any I/O error or unexpected EOF.
+// Positioned reads keep the shared handle immutable, so workers never serialise on a
+// seek+read critical section (a shared cursor would make the ~1 MB reads mutually exclusive).
+fn read_chunk_exact(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut total_read = 0;
+    while total_read < buf.len() {
+        let pos = offset.checked_add(total_read as u64).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidInput, "chunk offset overflowed u64")
+        })?;
+
+        #[cfg(unix)]
+        let read = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(&mut buf[total_read..], pos)
+        };
+        #[cfg(windows)]
+        let read = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(&mut buf[total_read..], pos)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let read = {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = file;
+            f.seek(SeekFrom::Start(pos))
+                .and_then(|_| Read::read(&mut f, &mut buf[total_read..]))
+        };
+
+        match read {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading file chunk",
+                ));
+            }
+            Ok(n) => total_read += n,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub fn compute_merkle_tree_root<P: AsRef<Path>>(
     file_path: P,
     config: SpongeConfig,
 ) -> io::Result<String> {
-    let file = File::open(&file_path)?;
-    let file_size = file.metadata()?.len() as usize;
+    let file = open_regular_file_no_follow(file_path.as_ref())?;
+    let file_size: u64 = file.metadata()?.len();
 
     if file_size == 0 {
-        // Fallback for empty files: hash of single empty leaf block
-        let empty_hash = hash_leaf_chunk(&[], config);
-        return Ok(empty_hash.iter().map(|b| format!("{:02x}", b)).collect());
+        let empty_leaf = hash_leaf_chunk(&[], config);
+        let root_bytes = finalize_root_hash(&empty_leaf, 0, 0, config);
+        return Ok(root_bytes.iter().map(|b| format!("{:02x}", b)).collect());
     }
 
-    let num_chunks = (file_size + CHUNK_SIZE_1MB - 1) / CHUNK_SIZE_1MB;
-    let leaves = Arc::new(Mutex::new(vec![[0u8; 32]; num_chunks]));
-    let file_arc = Arc::new(Mutex::new(file));
-    let mut workers = Vec::new();
+    let total_chunks: u64 = file_size.div_ceil(CHUNK_SIZE_1MB as u64);
+    let num_chunks_usize = usize::try_from(total_chunks).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "file chunk count exceeds platform addressable memory",
+        )
+    })?;
 
-    // PHASE 1: Multi-threaded parallel leaf allocation
-    for chunk_idx in 0..num_chunks {
+    // Fallible allocation: a huge sparse file must fail cleanly instead of aborting
+    // the process through an out-of-memory allocation.
+    let mut leaves_vec: Vec<[u8; 32]> = Vec::new();
+    leaves_vec.try_reserve_exact(num_chunks_usize).map_err(|_| {
+        io::Error::new(
+            ErrorKind::Other,
+            "insufficient memory for Merkle leaf table",
+        )
+    })?;
+    leaves_vec.resize(num_chunks_usize, [0u8; 32]);
+    let leaves = Arc::new(Mutex::new(leaves_vec));
+    // Immutable shared handle: only positioned reads are issued from workers.
+    let file_arc = Arc::new(file);
+    let next_chunk = Arc::new(AtomicU64::new(0));
+    let abort_flag = Arc::new(AtomicBool::new(false));
+
+    let available_cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, MAX_WORKER_THREADS);
+    let worker_count = std::cmp::min(available_cores, num_chunks_usize);
+
+    let mut workers = Vec::with_capacity(worker_count);
+
+    // PHASE 1: Bounded multi-threaded leaf hashing with per-worker buffer reuse
+    for _ in 0..worker_count {
         let file_clone = Arc::clone(&file_arc);
         let leaves_clone = Arc::clone(&leaves);
+        let next_chunk_clone = Arc::clone(&next_chunk);
+        let abort_clone = Arc::clone(&abort_flag);
 
-        let handle = thread::spawn(move || {
+        let handle = thread::spawn(move || -> io::Result<()> {
             let mut local_buf = vec![0u8; CHUNK_SIZE_1MB];
-            let bytes_read = {
-                let mut f = file_clone.lock().expect("mutex poisoned");
-                let offset = (chunk_idx as u64) * (CHUNK_SIZE_1MB as u64);
-                let _ = f.seek(SeekFrom::Start(offset));
-                f.read(&mut local_buf).unwrap_or(0)
-            };
-            let chunk_hash = hash_leaf_chunk(&local_buf[..bytes_read], config);
-            let mut l = leaves_clone.lock().expect("mutex poisoned");
-            l[chunk_idx] = chunk_hash;
+
+            loop {
+                if abort_clone.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+
+                let chunk_idx = next_chunk_clone.fetch_add(1, Ordering::Relaxed);
+                if chunk_idx >= total_chunks {
+                    break;
+                }
+
+                let offset = chunk_idx * (CHUNK_SIZE_1MB as u64);
+                let expected_bytes =
+                    std::cmp::min(CHUNK_SIZE_1MB as u64, file_size - offset) as usize;
+
+                if let Err(e) =
+                    read_chunk_exact(&file_clone, offset, &mut local_buf[..expected_bytes])
+                {
+                    abort_clone.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+
+                let chunk_hash = hash_leaf_chunk(&local_buf[..expected_bytes], config);
+                let mut l = leaves_clone
+                    .lock()
+                    .map_err(|_| io::Error::new(ErrorKind::Other, "leaves mutex poisoned"))?;
+                l[chunk_idx as usize] = chunk_hash;
+            }
+
+            Ok(())
         });
         workers.push(handle);
     }
 
+    let mut first_io_error: Option<io::Error> = None;
     for worker in workers {
-        let _ = worker.join();
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_io_error.is_none() {
+                    first_io_error = Some(e);
+                }
+            }
+            Err(_) => {
+                if first_io_error.is_none() {
+                    first_io_error = Some(io::Error::new(
+                        ErrorKind::Other,
+                        "worker thread panicked during Merkle leaf calculation",
+                    ));
+                }
+            }
+        }
     }
 
-    // PHASE 2: Symmetrical Pairwise Reduction Tree Collapse
+    if let Some(err) = first_io_error {
+        return Err(err);
+    }
+
+    // PHASE 2: Pairwise Reduction Tree Collapse (CVE-2012-2459 hardened)
     let mut current_level = Arc::try_unwrap(leaves)
-        .expect("worker threads still hold Arc reference")
+        .map_err(|_| io::Error::new(ErrorKind::Other, "worker threads still hold Arc reference"))?
         .into_inner()
-        .expect("mutex poisoned");
+        .map_err(|_| io::Error::new(ErrorKind::Other, "leaves mutex poisoned"))?;
 
     while current_level.len() > 1 {
-        let mut next_level = Vec::with_capacity((current_level.len() + 1) / 2);
+        let mut next_level = Vec::with_capacity(current_level.len().div_ceil(2));
         let mut i = 0;
 
         while i < current_level.len() {
             if i + 1 < current_level.len() {
-                // Symmetrical regular pair matching
                 let node_hash =
-                    hash_internal_node(0x01, &current_level[i], &current_level[i + 1], config);
+                    hash_internal_node(&current_level[i], &current_level[i + 1], config);
                 next_level.push(node_hash);
             } else {
-                // Asymmetrical odd index matching: duplicate node with itself
-                let node_hash =
-                    hash_internal_node(0x01, &current_level[i], &current_level[i], config);
+                // Never duplicate odd trailing nodes; domain-separate with 0x02
+                let node_hash = hash_odd_node(&current_level[i], config);
                 next_level.push(node_hash);
             }
             i += 2;
@@ -329,13 +535,14 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
         current_level = next_level;
     }
 
-    let root_bytes = current_level[0];
+    let root_bytes = finalize_root_hash(&current_level[0], file_size, total_chunks, config);
     Ok(root_bytes.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
+    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    if raw_args.is_empty() {
         println!("--- ITH-Tree: Parallel Merkle Tree Engine ---");
         println!("Usage:  ith_tree [/boostc] <file_path>");
         println!("Flags:");
@@ -344,13 +551,12 @@ fn main() {
     }
 
     let mut boost_c = false;
-    let mut path_parts: Vec<&str> = Vec::new();
+    let mut path_parts: Vec<OsString> = Vec::new();
 
-    for arg in &args[1..] {
-        if arg.eq_ignore_ascii_case("/boostc") {
-            boost_c = true;
-        } else {
-            path_parts.push(arg.as_str());
+    for arg in raw_args {
+        match arg.to_str() {
+            Some(s) if s.eq_ignore_ascii_case("/boostc") => boost_c = true,
+            _ => path_parts.push(arg),
         }
     }
 
@@ -362,13 +568,25 @@ fn main() {
         std::process::exit(1);
     }
 
-    let raw_path = path_parts.join(" ");
-    let file_path = raw_path.trim_matches('"');
+    // Re-join unquoted multi-word paths, never requiring the path itself to be UTF-8.
+    let mut raw_path = OsString::new();
+    for (i, part) in path_parts.iter().enumerate() {
+        if i > 0 {
+            raw_path.push(" ");
+        }
+        raw_path.push(part);
+    }
+    let file_path: PathBuf = match raw_path.to_str() {
+        Some(s) => PathBuf::from(s.trim_matches('"')),
+        None => PathBuf::from(&raw_path),
+    };
 
-    if !Path::new(file_path).exists() {
+    if !file_path.exists() {
         eprintln!(
             "{}Error: file not found: {}{}",
-            COLOR_RED, file_path, COLOR_RESET
+            COLOR_RED,
+            sanitize_path(&file_path),
+            COLOR_RESET
         );
         std::process::exit(1);
     }
@@ -383,11 +601,16 @@ fn main() {
         SpongeConfig::standard()
     };
 
-    match compute_merkle_tree_root(file_path, config) {
+    match compute_merkle_tree_root(&file_path, config) {
         Ok(root_hash) => println!("{}", root_hash),
-        Err(e) => eprintln!(
-            "{}Error processing Merkle tree: {}{}",
-            COLOR_RED, e, COLOR_RESET
-        ),
+        Err(e) => {
+            eprintln!(
+                "{}Error processing Merkle tree: {}{}",
+                COLOR_RED,
+                sanitize_display(&e.to_string()),
+                COLOR_RESET
+            );
+            std::process::exit(1);
+        }
     }
 }
