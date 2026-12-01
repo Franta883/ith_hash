@@ -1,20 +1,12 @@
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
 
-const STATE_WORDS: usize = 25;                                             
-const CHUNK_SIZE_1MB: usize = 1_048_576;                              
-const MAX_WORKER_THREADS: usize = 32;
-
-const DOMAIN_LEAF: u8 = 0x00;
-const DOMAIN_INTERNAL_PAIR: u8 = 0x01;
-const DOMAIN_INTERNAL_ODD: u8 = 0x02;
-const DOMAIN_ROOT_FINAL: u8 = 0x03;
+const BASE64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const MAX_SIGNATURE_LEN: usize = 64;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
 
 const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_GREEN: &str = "\x1b[32m";
@@ -27,8 +19,8 @@ const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const O_NONBLOCK: i32 = 0x0004;
 
-                                                                              
-                                                            
+                                                                               
+                                                                    
 #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
@@ -51,19 +43,18 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
 /// plus Unicode bidi-override / format characters as `\u{NNNN}`, so attacker-controlled
-/// file names cannot inject ANSI escape sequences or visually reorder surrounding output.
+/// file names cannot inject ANSI escape sequences or visually reorder output.
 fn sanitize_display(input: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let code = ch as u32;
         if (0x00..=0x1F).contains(&code) || (0x7F..=0x9F).contains(&code) {
-            use std::fmt::Write;
             let _ = write!(&mut out, "\\x{:02x}", code);
         } else if matches!(
             code,
             0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
         ) {
-            use std::fmt::Write;
             let _ = write!(&mut out, "\\u{{{:04x}}}", code);
         } else {
             out.push(ch);
@@ -79,30 +70,31 @@ fn sanitize_path(path: &Path) -> String {
 
 /// Opens a path only if it is a regular file, refusing symlinks and special files.
 /// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
-/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection) rather than only by
-/// the preceding `lstat`, so a symlink swapped in between the two cannot be followed.
-/// `O_NONBLOCK` prevents an indefinite hang if a FIFO is swapped in, and the opened
-/// descriptor is re-validated before any byte is read.
+/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection), not only by the
+/// preceding `lstat`, so a symlink swapped in between the two cannot be followed.
+/// `O_NONBLOCK` also keeps a FIFO or device from blocking the open indefinitely.
 fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
-    let sym_meta = fs::symlink_metadata(file_path)?;
+    let sym_meta = std::fs::symlink_metadata(file_path)?;
     if sym_meta.file_type().is_symlink() {
         return Err(io::Error::new(
-            ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidInput,
             "Refusing to follow symlink",
         ));
     }
     if !sym_meta.file_type().is_file() {
         return Err(io::Error::new(
-            ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidInput,
             "Target is not a regular file",
         ));
     }
 
-    let mut opts = fs::OpenOptions::new();
+    let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+                                                                                  
+                                                                    
         opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     }
     #[cfg(windows)]
@@ -119,458 +111,320 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(
-                ErrorKind::InvalidInput,
+                io::ErrorKind::InvalidInput,
                 "Refusing to follow reparse point / symlink",
             ));
         }
     }
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
-            ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidInput,
             "Target descriptor is not a regular file",
         ));
     }
     Ok(file)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SpongeConfig {
-    pub capacity_bits: usize,
-    pub rate_words: usize,
-    pub block_size_bytes: usize,
-}
-
-impl SpongeConfig {
-    /// Standard Mode: c = 1024 bits, r = 576 bits (9 words / 72 bytes)
-    pub fn standard() -> Self {
-        Self {
-            capacity_bits: 1024,
-            rate_words: 9,
-            block_size_bytes: 72,
-        }
-    }
-
-    /// Boosted Capacity Mode (/boostc): c = 1536 bits, r = 64 bits (1 word / 8 bytes)
-    pub fn boosted() -> Self {
-        Self {
-            capacity_bits: 1536,
-            rate_words: 1,
-            block_size_bytes: 8,
-        }
-    }
-}
-
-                                                                           
-                                                   
-                                                                           
-/// Keccak rho rotation offsets in the state index order used below.
-const RHO_CONSTANTS: [u32; 25] = [
-    0,  1,  62, 28, 27,
-    36, 44, 6,  55, 20,
-    3,  10, 43, 25, 39,
-    41, 45, 15, 21, 8,
-    18, 2,  61, 56, 14,
-];
-
-fn permute_state(state: &mut [u64; STATE_WORDS]) {
-    for round in 1..=24u32 {
-                                   
-        let mut c_parity = [0u64; 5];
-        for i in 0..5 {
-            c_parity[i] = state[i] ^ state[i + 5] ^ state[i + 10] ^ state[i + 15] ^ state[i + 20];
-        }
-        for i in 0..5 {
-            let m_mix = c_parity[(i + 4) % 5] ^ c_parity[(i + 1) % 5].rotate_left(1);
-            for j in 0..5 {
-                state[i + j * 5] ^= m_mix;
-            }
-        }
-
                                                                                       
-        let mut advanced_state = [0u64; STATE_WORDS];
-        for i in 0..STATE_WORDS {
-            let x = i % 5;
-            let y = i / 5;
-            let new_x = y;
-            let new_y = (2 * x + 3 * y) % 5;
-            let target_index = new_x + 5 * new_y;
-            advanced_state[target_index] = state[i].rotate_left(RHO_CONSTANTS[i]);
-        }
-        *state = advanced_state;
-
-                                            
-        let mut chi_state = [0u64; STATE_WORDS];
-        for i in 0..STATE_WORDS {
-            let s1 = state[(i + 1) % STATE_WORDS];
-            let s2 = state[(i + 2) % STATE_WORDS];
-            chi_state[i] = state[i] ^ ((!s1) & s2);
-        }
-        *state = chi_state;
-
-                                                   
-        let r = round as u64;
-        let base_constant = 0x9e3779b97f4a7c15u64.rotate_left(round) ^ (r << 48) ^ (!r);
-        for i in 0..STATE_WORDS {
-            let unique_word_salt = (i as u64)
-                .wrapping_mul(0xbf58476d1ce4e5b9u64)
-                .rotate_left(i as u32);
-            state[i] ^= base_constant ^ unique_word_salt;
-        }
+                                                                 
+const fn generate_gear_matrix() -> [u64; 256] {
+    let mut matrix = [0u64; 256];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut i = 0;
+    while i < 256 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        matrix[i] = z;
+        i += 1;
     }
+    matrix
 }
 
-                                                                           
-                                                
-                                                                           
-fn absorb_block(state: &mut [u64; STATE_WORDS], block: &[u8], rate_words: usize) {
-    for i in 0..rate_words {
-        let start = i * 8;
-        let mut word_bytes = [0u8; 8];
-        word_bytes.copy_from_slice(&block[start..start + 8]);
-        state[i] ^= u64::from_le_bytes(word_bytes);
-    }
-    permute_state(state);
+const GEAR_MATRIX: [u64; 256] = generate_gear_matrix();
+
+/// Incremental per-chunk state to support constant-memory streaming.
+struct ChunkState {
+    fnv_hash: u32,
+    counts: [u64; 256],
+    len: u64,
 }
 
-/// Largest supported sponge block (the standard profile: 9 rate words).
-const MAX_BLOCK_BYTES: usize = 72;
-
-/// Capacity floor, in bits: the rate may never grow so far that the state keeps less than
-/// this much capacity. `MAX_BLOCK_BYTES` already implies it (9 rate words of 25), but stating
-/// the invariant here means a future profile — or a hand-built `SpongeConfig` — cannot
-/// silently weaken the sponge.
-const MIN_CAPACITY_BITS: usize = 1024;
-const MAX_RATE_WORDS: usize = STATE_WORDS - MIN_CAPACITY_BITS / 64;
-
-                                                                        
-fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32] {
-    let mut state: [u64; STATE_WORDS] = [0; STATE_WORDS];
-                                                                                
-    debug_assert!(
-        config.capacity_bits >= MIN_CAPACITY_BITS,
-        "SpongeConfig capacity is below the {MIN_CAPACITY_BITS}-bit floor"
-    );
-    let block_size = config.block_size_bytes.clamp(8, MAX_BLOCK_BYTES);
-    let rate_words = config
-        .rate_words
-        .min(block_size / 8)
-        .min(MAX_RATE_WORDS);
-
-    let mut data_idx = 0;
-    let mut is_first_block = true;
-
-    loop {
-                                                                                   
-                                                             
-        let mut block_data = [0u8; MAX_BLOCK_BYTES];
-        let mut b_len = 0;
-
-        if is_first_block {
-            block_data[0] = prefix;
-            b_len += 1;
-            is_first_block = false;
+impl ChunkState {
+    fn new() -> Self {
+        Self {
+            fnv_hash: 2_166_136_261u32,
+            counts: [0u64; 256],
+            len: 0,
         }
+    }
 
-        while b_len < block_size && data_idx < payload.len() {
-            block_data[b_len] = payload[data_idx];
-            b_len += 1;
-            data_idx += 1;
+    #[inline]
+    fn update(&mut self, byte: u8) {
+        self.fnv_hash ^= byte as u32;
+        self.fnv_hash = self.fnv_hash.wrapping_mul(16_777_619);
+        self.counts[byte as usize] += 1;
+        self.len += 1;
+    }
+
+    fn reset(&mut self) {
+        self.fnv_hash = 2_166_136_261u32;
+        self.counts = [0u64; 256];
+        self.len = 0;
+    }
+
+    /// Mixes all 32 bits via a MurmurHash3-style avalanche finalizer before
+    /// XOR-folding into a 6-bit Base64 character index.
+    fn finalize_base64_char(&self) -> char {
+        let mut h = self.fnv_hash;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 13;
+        h = h.wrapping_mul(0xc2b2_ae35);
+        h ^= h >> 16;
+
+        let folded = (h ^ (h >> 6) ^ (h >> 12) ^ (h >> 18) ^ (h >> 24)) & 0x3F;
+        BASE64_CHARS[folded as usize] as char
+    }
+
+    /// Computes Shannon entropy directly from the byte frequency table.
+    fn finalize_entropy_char(&self) -> char {
+        if self.len == 0 {
+            return '0';
         }
-
-        if b_len == block_size {
-                                                                                                       
-            absorb_block(&mut state, &block_data[..block_size], rate_words);
-        } else {
-                                                                                     
-            block_data[b_len] |= 0x01;
-
-            if b_len < block_size - 1 {
-                block_data[block_size - 1] |= 0x80;
-                absorb_block(&mut state, &block_data[..block_size], rate_words);
-            } else {
-                absorb_block(&mut state, &block_data[..block_size], rate_words);
-                let mut final_block = [0u8; MAX_BLOCK_BYTES];
-                final_block[block_size - 1] |= 0x80;
-                absorb_block(&mut state, &final_block[..block_size], rate_words);
+        let total = self.len as f64;
+        let mut entropy = 0.0;
+        for &count in &self.counts {
+            if count > 0 {
+                let p = count as f64 / total;
+                entropy -= p * p.log2();
             }
-            break;
         }
+        let scaled = (entropy * 1.875).round() as u32;
+        let clamped = scaled.min(15);
+        std::char::from_digit(clamped, 16).unwrap_or('0')
     }
-
-                                       
-    let mut out = [0u8; 32];
-    let mut bytes_squeezed = 0;
-
-    while bytes_squeezed < 32 {
-        for i in 0..rate_words {
-            if bytes_squeezed >= 32 {
-                break;
-            }
-            let word_bytes = state[i].to_le_bytes();
-            let copy_len = std::cmp::min(8, 32 - bytes_squeezed);
-            out[bytes_squeezed..bytes_squeezed + copy_len].copy_from_slice(&word_bytes[..copy_len]);
-            bytes_squeezed += copy_len;
-        }
-        if bytes_squeezed < 32 {
-            permute_state(&mut state);
-        }
-    }
-
-    out
 }
 
-                                                             
-fn hash_internal_node(
-    data1: &[u8; 32],
-    data2: &[u8; 32],
-    config: SpongeConfig,
-) -> [u8; 32] {
-    let mut combined = [0u8; 64];
-    combined[..32].copy_from_slice(data1);
-    combined[32..64].copy_from_slice(data2);
-    hash_with_domain(DOMAIN_INTERNAL_PAIR, &combined, config)
-}
-
-                                                                             
-fn hash_odd_node(data: &[u8; 32], config: SpongeConfig) -> [u8; 32] {
-    hash_with_domain(DOMAIN_INTERNAL_ODD, data, config)
-}
-
-                                                                   
-fn hash_leaf_chunk(data: &[u8], config: SpongeConfig) -> [u8; 32] {
-    hash_with_domain(DOMAIN_LEAF, data, config)
-}
-
-                                                                                       
-fn finalize_root_hash(
-    tree_root: &[u8; 32],
-    file_size: u64,
-    total_chunks: u64,
-    config: SpongeConfig,
-) -> [u8; 32] {
-    let mut payload = [0u8; 48];
-    payload[..32].copy_from_slice(tree_root);
-    payload[32..40].copy_from_slice(&file_size.to_le_bytes());
-    payload[40..48].copy_from_slice(&total_chunks.to_le_bytes());
-    hash_with_domain(DOMAIN_ROOT_FINAL, &payload, config)
-}
-
-                                                                                        
-                                                                                     
-                                                                                              
-fn read_chunk_exact(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    let mut total_read = 0;
-    while total_read < buf.len() {
-        let pos = offset.checked_add(total_read as u64).ok_or_else(|| {
-            io::Error::new(ErrorKind::InvalidInput, "chunk offset overflowed u64")
-        })?;
-
-        #[cfg(unix)]
-        let read = {
-            use std::os::unix::fs::FileExt;
-            file.read_at(&mut buf[total_read..], pos)
-        };
-        #[cfg(windows)]
-        let read = {
-            use std::os::windows::fs::FileExt;
-            file.seek_read(&mut buf[total_read..], pos)
-        };
-        #[cfg(not(any(unix, windows)))]
-        let read = {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = file;
-            f.seek(SeekFrom::Start(pos))
-                .and_then(|_| Read::read(&mut f, &mut buf[total_read..]))
-        };
-
-        match read {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "unexpected EOF while reading file chunk",
-                ));
-            }
-            Ok(n) => total_read += n,
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-pub fn compute_merkle_tree_root<P: AsRef<Path>>(
-    file_path: P,
-    config: SpongeConfig,
-) -> io::Result<String> {
-    let file = open_regular_file_no_follow(file_path.as_ref())?;
-    let file_size: u64 = file.metadata()?.len();
+pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
+                                                                                  
+                                                        
+    let mut file = open_regular_file_no_follow(file_path.as_ref())?;
+    let file_size = file.metadata()?.len();
 
     if file_size == 0 {
-        let empty_leaf = hash_leaf_chunk(&[], config);
-        let root_bytes = finalize_root_hash(&empty_leaf, 0, 0, config);
-        return Ok(root_bytes.iter().map(|b| format!("{:02x}", b)).collect());
+        return Ok("4:A:A:0:0".to_string());
     }
 
-    let total_chunks: u64 = file_size.div_ceil(CHUNK_SIZE_1MB as u64);
-    let num_chunks_usize = usize::try_from(total_chunks).map_err(|_| {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            "file chunk count exceeds platform addressable memory",
-        )
-    })?;
+    let mut b: u64 = 4;
+    while b * (MAX_SIGNATURE_LEN as u64) < file_size && b < 4_194_304 {
+        b *= 2;
+    }
+    let b2 = b * 2;
+
+                                                                        
+    let shift_b = 64 - b.trailing_zeros();
+    let mask_b = b - 1;
+    let shift_2b = 64 - b2.trailing_zeros();
+    let mask_2b = b2 - 1;
+
+    let mut sig_b = String::with_capacity(MAX_SIGNATURE_LEN);
+    let mut sig_2b = String::with_capacity(MAX_SIGNATURE_LEN);
+    let mut ent_b = String::with_capacity(MAX_SIGNATURE_LEN);
+    let mut ent_2b = String::with_capacity(MAX_SIGNATURE_LEN);
+
+    let mut state_b = ChunkState::new();
+    let mut state_2b = ChunkState::new();
+    let mut rolling_hash = 0u64;
+
+    let mut buf = [0u8; STREAM_BUF_SIZE];
+
+    loop {
+        let bytes_read = file.read(&mut buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        for &byte in &buf[..bytes_read] {
+            rolling_hash = (rolling_hash << 1).wrapping_add(GEAR_MATRIX[byte as usize]);
+            state_b.update(byte);
+            state_2b.update(byte);
+
+                                                                                                
+            if (rolling_hash >> shift_b) == mask_b
+                && state_b.len >= b / 2
+                && sig_b.len() < MAX_SIGNATURE_LEN - 1
+            {
+                sig_b.push(state_b.finalize_base64_char());
+                ent_b.push(state_b.finalize_entropy_char());
+                state_b.reset();
+            }
+
+            if (rolling_hash >> shift_2b) == mask_2b
+                && state_2b.len >= b2 / 2
+                && sig_2b.len() < MAX_SIGNATURE_LEN - 1
+            {
+                sig_2b.push(state_2b.finalize_base64_char());
+                ent_2b.push(state_2b.finalize_entropy_char());
+                state_2b.reset();
+            }
+        }
+    }
+
+                                                     
+    if state_b.len > 0 && sig_b.len() < MAX_SIGNATURE_LEN {
+        sig_b.push(state_b.finalize_base64_char());
+        ent_b.push(state_b.finalize_entropy_char());
+    }
+    if state_2b.len > 0 && sig_2b.len() < MAX_SIGNATURE_LEN {
+        sig_2b.push(state_2b.finalize_base64_char());
+        ent_2b.push(state_2b.finalize_entropy_char());
+    }
+
+    if sig_b.is_empty() {
+        sig_b.push('A');
+        ent_b.push('0');
+    }
+    if sig_2b.is_empty() {
+        sig_2b.push('A');
+        ent_2b.push('0');
+    }
+
+    Ok(format!("{}:{}:{}:{}:{}", b, sig_b, sig_2b, ent_b, ent_2b))
+}
+
+/// Space-optimized O(min(N, M)) Levenshtein distance capped at MAX_SIGNATURE_LEN.
+fn levenshtein_distance(s1: &str, s2: &str) -> usize {
+    let v1: Vec<char> = s1.chars().take(MAX_SIGNATURE_LEN).collect();
+    let v2: Vec<char> = s2.chars().take(MAX_SIGNATURE_LEN).collect();
+    let len1 = v1.len();
+    let len2 = v2.len();
+
+    let mut prev: Vec<usize> = (0..=len2).collect();
+    let mut curr = vec![0usize; len2 + 1];
+
+    for i in 1..=len1 {
+        curr[0] = i;
+        for j in 1..=len2 {
+            let cost = if v1[i - 1] == v2[j - 1] { 0 } else { 1 };
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[len2]
+}
+
+fn normalized_similarity(s1: &str, s2: &str) -> f64 {
+    let len1 = s1.chars().take(MAX_SIGNATURE_LEN).count();
+    let len2 = s2.chars().take(MAX_SIGNATURE_LEN).count();
+    let max_len = len1.max(len2);
+    if max_len == 0 {
+        return 100.0;
+    }
+    let dist = levenshtein_distance(s1, s2);
+    (1.0 - (dist as f64 / max_len as f64)) * 100.0
+}
+
+pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
+                                                                                
+    const MAX_HASH_INPUT_LEN: usize = 4096;
+    if h1.len() > MAX_HASH_INPUT_LEN || h2.len() > MAX_HASH_INPUT_LEN {
+        return 0.0;
+    }
+
+    let p1: Vec<&str> = h1.split(':').collect();
+    let p2: Vec<&str> = h2.split(':').collect();
+    if p1.len() < 4 || p2.len() < 4 {
+        return 0.0;
+    }
+
+    let b1: u64 = match p1[0].parse::<u64>() {
+        Ok(val) if val >= 4 && val.is_power_of_two() => val,
+        _ => return 0.0,
+    };
+    let b2: u64 = match p2[0].parse::<u64>() {
+        Ok(val) if val >= 4 && val.is_power_of_two() => val,
+        _ => return 0.0,
+    };
 
                                                                                     
-                                                       
-    let mut leaves_vec: Vec<[u8; 32]> = Vec::new();
-    leaves_vec.try_reserve_exact(num_chunks_usize).map_err(|_| {
-        io::Error::new(
-            ErrorKind::Other,
-            "insufficient memory for Merkle leaf table",
-        )
-    })?;
-    leaves_vec.resize(num_chunks_usize, [0u8; 32]);
-    let leaves = Arc::new(Mutex::new(leaves_vec));
-                                                                              
-    let file_arc = Arc::new(file);
-    let next_chunk = Arc::new(AtomicU64::new(0));
-    let abort_flag = Arc::new(AtomicBool::new(false));
+    let (s1, s2, e1_opt, e2_opt) = if b1 == b2 {
+        (p1[1], p2[1], Some(p1[3]), Some(p2[3]))
+    } else if b2.checked_mul(2) == Some(b1) {
+                                                                        
+        let e2 = p2.get(4).copied();
+        (p1[1], p2[2], Some(p1[3]), e2)
+    } else if b1.checked_mul(2) == Some(b2) {
+                                                                        
+        let e1 = p1.get(4).copied();
+        (p1[2], p2[1], e1, Some(p2[3]))
+    } else {
+        return 0.0;
+    };
 
-    let available_cores = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, MAX_WORKER_THREADS);
-    let worker_count = std::cmp::min(available_cores, num_chunks_usize);
+    let sig_score = normalized_similarity(s1, s2);
 
-    let mut workers = Vec::with_capacity(worker_count);
-
-                                                                                
-    for _ in 0..worker_count {
-        let file_clone = Arc::clone(&file_arc);
-        let leaves_clone = Arc::clone(&leaves);
-        let next_chunk_clone = Arc::clone(&next_chunk);
-        let abort_clone = Arc::clone(&abort_flag);
-
-        let handle = thread::spawn(move || -> io::Result<()> {
-            let mut local_buf = vec![0u8; CHUNK_SIZE_1MB];
-
-            loop {
-                if abort_clone.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-
-                let chunk_idx = next_chunk_clone.fetch_add(1, Ordering::Relaxed);
-                if chunk_idx >= total_chunks {
-                    break;
-                }
-
-                let offset = chunk_idx * (CHUNK_SIZE_1MB as u64);
-                let expected_bytes =
-                    std::cmp::min(CHUNK_SIZE_1MB as u64, file_size - offset) as usize;
-
-                if let Err(e) =
-                    read_chunk_exact(&file_clone, offset, &mut local_buf[..expected_bytes])
-                {
-                    abort_clone.store(true, Ordering::Relaxed);
-                    return Err(e);
-                }
-
-                let chunk_hash = hash_leaf_chunk(&local_buf[..expected_bytes], config);
-                let mut l = leaves_clone
-                    .lock()
-                    .map_err(|_| io::Error::new(ErrorKind::Other, "leaves mutex poisoned"))?;
-                l[chunk_idx as usize] = chunk_hash;
-            }
-
-            Ok(())
-        });
-        workers.push(handle);
-    }
-
-    let mut first_io_error: Option<io::Error> = None;
-    for worker in workers {
-        match worker.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if first_io_error.is_none() {
-                    first_io_error = Some(e);
-                }
-            }
-            Err(_) => {
-                if first_io_error.is_none() {
-                    first_io_error = Some(io::Error::new(
-                        ErrorKind::Other,
-                        "worker thread panicked during Merkle leaf calculation",
-                    ));
-                }
-            }
+    if let (Some(e1), Some(e2)) = (e1_opt, e2_opt) {
+        if !e1.is_empty() && !e2.is_empty() {
+            let ent_score = normalized_similarity(e1, e2);
+            return (sig_score * 0.8) + (ent_score * 0.2);
         }
     }
 
-    if let Some(err) = first_io_error {
-        return Err(err);
-    }
-
-                                                                         
-    let mut current_level = Arc::try_unwrap(leaves)
-        .map_err(|_| io::Error::new(ErrorKind::Other, "worker threads still hold Arc reference"))?
-        .into_inner()
-        .map_err(|_| io::Error::new(ErrorKind::Other, "leaves mutex poisoned"))?;
-
-    while current_level.len() > 1 {
-        let mut next_level = Vec::with_capacity(current_level.len().div_ceil(2));
-        let mut i = 0;
-
-        while i < current_level.len() {
-            if i + 1 < current_level.len() {
-                let node_hash =
-                    hash_internal_node(&current_level[i], &current_level[i + 1], config);
-                next_level.push(node_hash);
-            } else {
-                                                                                
-                let node_hash = hash_odd_node(&current_level[i], config);
-                next_level.push(node_hash);
-            }
-            i += 2;
-        }
-        current_level = next_level;
-    }
-
-    let root_bytes = finalize_root_hash(&current_level[0], file_size, total_chunks, config);
-    Ok(root_bytes.iter().map(|b| format!("{:02x}", b)).collect())
+    sig_score
 }
 
 fn main() {
                                                                                   
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if raw_args.is_empty() {
-        println!("--- ITH-Tree: Parallel Merkle Tree Engine ---");
-        println!("Usage:  ith_tree [/boostc] <file_path>");
-        println!("Flags:");
-        println!("  /boostc   Boost sponge capacity (c) from 1024 bits to 1536 bits (rate = 64 bits)");
+        println!("--- ITH-Fuzzy: CTPS Fuzzy Hashing Tool ---");
+        println!("Generation:  ith_fuzzy <file_path>");
+        println!("Comparison:  ith_fuzzy /compare <hash_1> <hash_2>");
         return;
     }
 
-    let mut boost_c = false;
-    let mut path_parts: Vec<OsString> = Vec::new();
-
-    for arg in raw_args {
-        match arg.to_str() {
-            Some(s) if s.eq_ignore_ascii_case("/boostc") => boost_c = true,
-            _ => path_parts.push(arg),
+    let is_compare = raw_args[0]
+        .to_str()
+        .is_some_and(|s| s == "/compare" || s == "--compare");
+    if is_compare {
+        if raw_args.len() < 3 {
+            eprintln!(
+                "{}Error: Two target hashes are required for comparison.{}",
+                COLOR_RED, COLOR_RESET
+            );
+            std::process::exit(1);
         }
-    }
-
-    if path_parts.is_empty() {
-        eprintln!(
-            "{}Error: No file path provided. Usage: ith_tree [/boostc] <file_path>{}",
-            COLOR_RED, COLOR_RESET
-        );
-        std::process::exit(1);
+                                                                                 
+        let (Some(h1), Some(h2)) = (raw_args[1].to_str(), raw_args[2].to_str()) else {
+            eprintln!(
+                "{}Error: Hash arguments must be valid UTF-8.{}",
+                COLOR_RED, COLOR_RESET
+            );
+            std::process::exit(1);
+        };
+        let score = compare_ctps_hashes(h1, h2);
+        if score > 50.0 {
+            println!(
+                "{}Similarity Score: {:.2}% [MATCH]{}",
+                COLOR_GREEN, score, COLOR_RESET
+            );
+        } else {
+            println!(
+                "{}Similarity Score: {:.2}% [MISMATCH]{}",
+                COLOR_RED, score, COLOR_RESET
+            );
+        }
+        return;
     }
 
                                                                                       
     let mut raw_path = OsString::new();
-    for (i, part) in path_parts.iter().enumerate() {
+    for (i, part) in raw_args.iter().enumerate() {
         if i > 0 {
             raw_path.push(" ");
         }
@@ -581,32 +435,13 @@ fn main() {
         None => PathBuf::from(&raw_path),
     };
 
-    if !file_path.exists() {
-        eprintln!(
-            "{}Error: file not found: {}{}",
-            COLOR_RED,
-            sanitize_path(&file_path),
-            COLOR_RESET
-        );
-        std::process::exit(1);
-    }
-
-    let config = if boost_c {
-        eprintln!(
-            "{}[Mode: Boosted Capacity | c = 1536 bits, r = 64 bits]{}",
-            COLOR_GREEN, COLOR_RESET
-        );
-        SpongeConfig::boosted()
-    } else {
-        SpongeConfig::standard()
-    };
-
-    match compute_merkle_tree_root(&file_path, config) {
-        Ok(root_hash) => println!("{}", root_hash),
+    match get_ctps_fuzzy_hash(&file_path) {
+        Ok(hash) => println!("{}", hash),
         Err(e) => {
             eprintln!(
-                "{}Error processing Merkle tree: {}{}",
+                "{}Error reading target file '{}': {}{}",
                 COLOR_RED,
+                sanitize_path(&file_path),
                 sanitize_display(&e.to_string()),
                 COLOR_RESET
             );
