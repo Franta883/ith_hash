@@ -19,8 +19,6 @@ const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const O_NONBLOCK: i32 = 0x0004;
 
-                                                                               
-                                                                    
 #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
@@ -93,14 +91,11 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-                                                                                  
-                                                                    
         opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-                                                                                 
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(file_path)?;
@@ -125,8 +120,6 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-                                                                                      
-                                                                 
 const fn generate_gear_matrix() -> [u64; 256] {
     let mut matrix = [0u64; 256];
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -209,8 +202,6 @@ impl ChunkState {
 }
 
 pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
-                                                                                  
-                                                        
     let mut file = open_regular_file_no_follow(file_path.as_ref())?;
     let file_size = file.metadata()?.len();
 
@@ -224,7 +215,6 @@ pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
     }
     let b2 = b * 2;
 
-                                                                        
     let shift_b = 64 - b.trailing_zeros();
     let mask_b = b - 1;
     let shift_2b = 64 - b2.trailing_zeros();
@@ -252,7 +242,6 @@ pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
             state_b.update(byte);
             state_2b.update(byte);
 
-                                                                                                
             if (rolling_hash >> shift_b) == mask_b
                 && state_b.len >= b / 2
                 && sig_b.len() < MAX_SIGNATURE_LEN - 1
@@ -273,7 +262,6 @@ pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
         }
     }
 
-                                                     
     if state_b.len > 0 && sig_b.len() < MAX_SIGNATURE_LEN {
         sig_b.push(state_b.finalize_base64_char());
         ent_b.push(state_b.finalize_entropy_char());
@@ -330,7 +318,6 @@ fn normalized_similarity(s1: &str, s2: &str) -> f64 {
 }
 
 pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
-                                                                                
     const MAX_HASH_INPUT_LEN: usize = 4096;
     if h1.len() > MAX_HASH_INPUT_LEN || h2.len() > MAX_HASH_INPUT_LEN {
         return 0.0;
@@ -351,15 +338,12 @@ pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
         _ => return 0.0,
     };
 
-                                                                                    
     let (s1, s2, e1_opt, e2_opt) = if b1 == b2 {
         (p1[1], p2[1], Some(p1[3]), Some(p2[3]))
     } else if b2.checked_mul(2) == Some(b1) {
-                                                                        
         let e2 = p2.get(4).copied();
         (p1[1], p2[2], Some(p1[3]), e2)
     } else if b1.checked_mul(2) == Some(b2) {
-                                                                        
         let e1 = p1.get(4).copied();
         (p1[2], p2[1], e1, Some(p2[3]))
     } else {
@@ -379,7 +363,6 @@ pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
 }
 
 fn main() {
-                                                                                  
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if raw_args.is_empty() {
         println!("--- ITH-Fuzzy: CTPS Fuzzy Hashing Tool ---");
@@ -399,7 +382,6 @@ fn main() {
             );
             std::process::exit(1);
         }
-                                                                                 
         let (Some(h1), Some(h2)) = (raw_args[1].to_str(), raw_args[2].to_str()) else {
             eprintln!(
                 "{}Error: Hash arguments must be valid UTF-8.{}",
@@ -422,7 +404,6 @@ fn main() {
         return;
     }
 
-                                                                                      
     let mut raw_path = OsString::new();
     for (i, part) in raw_args.iter().enumerate() {
         if i > 0 {

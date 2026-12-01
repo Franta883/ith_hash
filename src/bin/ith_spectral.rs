@@ -8,15 +8,12 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-// ============================================================================
-// MATHEMATICAL & ARCHITECTURAL CONSTANTS
-// ============================================================================
 
 const Q: u64 = 0xFFFF_FFFF_0000_0001;
 const N: usize = 64;
 const OMEGA_64: u64 = 16_307_326_096_582_861_471;
 const HALF_WINDOW: usize = 32;
-const WINDOW_SIZE: usize = HALF_WINDOW * 2; // 64
+const WINDOW_SIZE: usize = HALF_WINDOW * 2;
 const MIN_CHUNK: usize = 64;
 const MAX_CHUNK: usize = 2048;
 const ENTROPY_SHIFT_THRESHOLD: u64 = 24_000;
@@ -28,8 +25,6 @@ const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const O_NONBLOCK: i32 = 0x0004;
 
-// O_NOFOLLOW / O_CLOEXEC are re-applied at open() time so a symlink cannot be
-// swapped in between the lstat check and the open (TOCTOU).
 #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
@@ -109,7 +104,6 @@ fn open_regular_file_no_follow(file_path: &std::path::Path) -> io::Result<File> 
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself instead of following it; rejected below.
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(file_path)?;
@@ -134,19 +128,16 @@ fn open_regular_file_no_follow(file_path: &std::path::Path) -> io::Result<File> 
     Ok(file)
 }
 
-// Domain separation constants for the sponge capacity
-const DOMAIN_CHUNK_DATA: u64 = 0x4348_554E_4B5F_4454; // "CHUNK_DT"
-const DOMAIN_LATTICE: u64    = 0x4C41_5454_4943_455F; // "LATTICE_"
-const DOMAIN_FINALIZE: u64   = 0x4649_4E41_4C49_5A45; // "FINALIZE"
+const DOMAIN_CHUNK_DATA: u64 = 0x4348_554E_4B5F_4454;
+const DOMAIN_LATTICE: u64    = 0x4C41_5454_4943_455F;
+const DOMAIN_FINALIZE: u64   = 0x4649_4E41_4C49_5A45;
 
-// Round constants (fractional parts of square roots of primes) to prevent zero fixed-points
 const ROUND_CONSTANTS: [u64; 12] = [
     0x428A2F98D728AE22, 0x7137449123EF65CD, 0xB5C0FBCFEC4D3B2F, 0xE9B5DBA58189DBBC,
     0x3956C25BF348B538, 0x59F111F1B605D019, 0x923F82A4AF194F9B, 0xAB1C5ED5DA6D8118,
     0xD807AA98A3030242, 0x12835B0145706FBE, 0x243185BE4EE4B28C, 0x550C7DC3D5FFB4E2,
 ];
 
-// Corrected c * log2(c) * 1024 lookup table for c in 0..=32 (and up to 64)
 const C_LOG2_C_TABLE: [u64; 65] = [
          0,      0,   2048,   4871,   8192,  11888,  15882,  20127,
      24576,  29203,  34016,  38939,  44063,  49299,  54672,  60164,
@@ -156,7 +147,7 @@ const C_LOG2_C_TABLE: [u64; 65] = [
     222879, 230188, 237544, 244946, 252393, 259884, 267418, 274995,
     282614, 290274, 297974, 305715, 313494, 321313, 329170, 337065,
     344997, 352965, 360970, 369011, 377087, 385199, 393345, 401526,
-    393216, // Fixed: 64 * log2(64) * 1024 = 393,216
+    393216,
 ];
 
 const THERMOMETER_LUT: [u8; 9] = [
@@ -185,15 +176,7 @@ impl fmt::Display for SelhHash {
     }
 }
 
-// ============================================================================
-// FINITE FIELD ARITHMETIC (F_q)
-// ============================================================================
 
-// Q = 2^64 - 2^32 + 1 is a pseudo-Mersenne prime, so 2^64 = 2^32 - 1 (mod Q).
-// Reduction therefore needs no integer division: a 128-bit product is folded with
-// shifts/multiplies and a couple of conditional subtractions. Inputs are normalised
-// first, so the results are identical to a plain `% Q` for every u64 input
-// (verified against the reference implementation over 20M random pairs).
 
 #[inline(always)]
 fn reduce_u64(v: u64) -> u64 {
@@ -227,9 +210,6 @@ fn mod_mul(a: u64, b: u64) -> u64 {
     t as u64
 }
 
-// ============================================================================
-// STEP 1: STATELESS LOCAL-HORIZON ENTROPY CHUNKING
-// ============================================================================
 
 /// Number of trailing bytes folded into the local boundary tag.
 const GEAR_BYTES: usize = 8;
@@ -273,8 +253,6 @@ pub fn dynamic_entropy_chunking(data: &[u8]) -> Vec<&[u8]> {
         );
     }
 
-    // Ring of pre-mixed byte tags: one public_matrix_a() per input byte instead of
-    // one per byte of the 8-byte gear window (8x fewer mixes in the hot loop).
     let mut gear_ring = [0u64; GEAR_BYTES];
     for k in 0..GEAR_BYTES {
         let idx = WINDOW_SIZE - GEAR_BYTES + k;
@@ -292,13 +270,11 @@ pub fn dynamic_entropy_chunking(data: &[u8]) -> Vec<&[u8]> {
         entropy_apply(&mut right_sum, &mut right_counts[moving_mid], false);
         entropy_apply(&mut right_sum, &mut right_counts[entering_right], true);
 
-        // For a 32-byte sub-window: 32 * log2(32) * 1024 = 163_840
         let left_entropy = 163_840u64.saturating_sub(left_sum);
         let right_entropy = 163_840u64.saturating_sub(right_sum);
         let local_delta = left_entropy.abs_diff(right_entropy);
 
         let chunk_len = i - start;
-        // Stateless local boundary condition: compares adjacent subwindows + local rolling tag
         gear_ring[(i - 1) & (GEAR_BYTES - 1)] = gear_value(data[i - 1]);
         let base = i & (GEAR_BYTES - 1);
         let mut gear_hash = 0x9E37_79B9_7F4A_7C15u64;
@@ -323,9 +299,6 @@ pub fn dynamic_entropy_chunking(data: &[u8]) -> Vec<&[u8]> {
     chunks
 }
 
-// ============================================================================
-// STEP 2: QUANTIZATION & DISCRETE NUMBER-THEORETIC TRANSFORM (NTT)
-// ============================================================================
 
 /// Used for the fuzzy topology path (smooth accumulation)
 fn quantize_chunk_fuzzy(chunk: &[u8]) -> [u64; N] {
@@ -341,14 +314,12 @@ fn quantize_chunk_crypto(chunk: &[u8], chunk_idx: u64) -> [u64; N] {
     let mut vec = [0u64; N];
     let mut state = 0x6A09_E667_F3BC_C908u64 ^ chunk_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for (idx, &byte) in chunk.iter().enumerate() {
-        // Mix byte value, exact position within chunk, and running nonlinear chain
         let pos_mix = (idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         state = (state ^ (byte as u64 + 1).wrapping_add(pos_mix))
             .rotate_left(17)
             .wrapping_mul(0x94D0_49BB_1331_11EB);
         vec[idx % N] = mod_add(vec[idx % N], state % (1 << 16));
     }
-    // Bind exact chunk length into constant term
     vec[0] = mod_add(vec[0], chunk.len() as u64);
     vec
 }
@@ -390,13 +361,9 @@ pub fn ntt_64(input: &[u64; N]) -> [u64; N] {
     a
 }
 
-// ============================================================================
-// STEP 3: CAPACITY-PROTECTED SPONGE & LATTICE PROJECTION
-// ============================================================================
 
 #[inline]
 fn public_matrix_a(i: usize, j: usize) -> u64 {
-    // Reject-sample style mixing to avoid zero entries in public matrix A
     let seed = ((i as u64) << 32) | (j as u64);
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -441,9 +408,6 @@ fn lattice_project_dual(
         for j in 0..N {
             let a = matrix[i][j];
             full_acc = mod_add(full_acc, mod_mul(a, crypto_spectrum[j]));
-            // local_matrix_a(a) is 1..=4 and fuzzy_quantized is a per-lane byte sum, so
-            // this product never approaches u64::MAX; wrapping_mul keeps that totality
-            // explicit instead of relying on release-mode wrap-around.
             local_acc = local_acc.wrapping_add(local_matrix_a(a).wrapping_mul(fuzzy_quantized[j]));
         }
         sis_digest[i] = full_acc;
@@ -471,11 +435,9 @@ impl HardenedLatticeSponge {
     /// Invertible (bijective) 12-round ARX + Feistel permutation over 16 x 64-bit words
     fn permute(&mut self) {
         for &rc in &ROUND_CONSTANTS {
-            // Add round constant to break symmetry and eliminate all-zero fixed points
             self.state[0] ^= rc;
             self.state[8] = self.state[8].wrapping_add(rc);
 
-            // Column ARX quarter-rounds (bijective over 2^64)
             for i in 0..4 {
                 let (a, b, c, d) = (i, i + 4, i + 8, i + 12);
                 self.state[a] = self.state[a].wrapping_add(self.state[b]);
@@ -491,7 +453,6 @@ impl HardenedLatticeSponge {
                 self.state[b] = (self.state[b] ^ self.state[c]).rotate_left(63);
             }
 
-            // Diagonal diffusion shuffle
             self.state.swap(1, 5);
             self.state.swap(2, 10);
             self.state.swap(3, 15);
@@ -517,7 +478,6 @@ impl HardenedLatticeSponge {
             self.permute();
         }
 
-        // 10*1 bit padding on the remainder block (rate = 64 bytes)
         let rem = chunks_iter.remainder();
         let mut pad_block = [0u8; 64];
         pad_block[..rem.len()].copy_from_slice(rem);
@@ -557,9 +517,6 @@ impl HardenedLatticeSponge {
     }
 }
 
-// ============================================================================
-// STEP 4: DUAL-OUTPUT GENERATION
-// ============================================================================
 
 pub fn selh_hash(data: &[u8]) -> SelhHash {
     let chunks = dynamic_entropy_chunking(data);
@@ -567,10 +524,8 @@ pub fn selh_hash(data: &[u8]) -> SelhHash {
     let mut topo_accum = [0u128; 128];
 
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        // 1. Absorb raw chunk bytes with 10*1 padding into the capacity-protected sponge
         sponge.absorb_bytes_padded(chunk, chunk_idx as u64);
 
-        // 2. Compute decoupled projections for crypto (SIS) and fuzzy (LSH) paths
         let fuzzy_quantized = quantize_chunk_fuzzy(chunk);
         let crypto_quantized = quantize_chunk_crypto(chunk, chunk_idx as u64);
 
@@ -580,10 +535,8 @@ pub fn selh_hash(data: &[u8]) -> SelhHash {
         let (sis_lattice, clean_topo) =
             lattice_project_dual(&fuzzy_quantized, &crypto_spectrum, &fuzzy_spectrum);
 
-        // 3. Absorb the lattice projection into the cryptographic sponge
         sponge.absorb_lattice(&sis_lattice);
 
-        // 4. Accumulate fuzzy topology in u128 to prevent overflow on large files
         for i in 0..128 {
             topo_accum[i] = topo_accum[i].wrapping_add(clean_topo[i] as u128);
         }
@@ -612,7 +565,6 @@ pub fn selh_hash(data: &[u8]) -> SelhHash {
 }
 
 fn main() {
-    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if raw_args.is_empty() {
         println!("--- ITH-Spectral: Spectral-Entropy Lattice Hash Engine (v2.1 Hardened) ---");
@@ -620,7 +572,6 @@ fn main() {
         return;
     }
 
-    // Re-join unquoted multi-word paths, never requiring the path itself to be UTF-8.
     let mut raw_path = OsString::new();
     for (i, part) in raw_args.iter().enumerate() {
         if i > 0 {
@@ -656,8 +607,6 @@ fn main() {
         }
     };
 
-    // Allocate once, fallibly: growth through read_to_end would otherwise abort the
-    // process on a multi-gigabyte input instead of reporting an error.
     let mut data: Vec<u8> = Vec::new();
     let Ok(capacity) = usize::try_from(snapshot_len) else {
         eprintln!("\x1b[31mError: file is too large to address on this platform\x1b[0m");
@@ -671,8 +620,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Read at most the size observed at open time: a growing file (log, /proc entry)
-    // can otherwise loop forever and consume unbounded memory.
     let mut limited = file.take(snapshot_len);
     if let Err(e) = limited.read_to_end(&mut data) {
         eprintln!(

@@ -1,3 +1,18 @@
+//! ITH-XOF Cryptographic Hash Engine (Hardened 3D Sponge)
+//!
+//! # Scoped `unsafe` Boundary Documentation
+//! Crate-wide `#![deny(unsafe_code)]` has been replaced with function-scoped
+//! `#[allow(unsafe_code)]` blocks restricted strictly to two audited boundaries:
+//! 1. **Volatile Memory Zeroization (`core::ptr::write_volatile`)**:
+//!    Used in `volatile_zero_u64_grid`, `volatile_zero_u64_slice`, `volatile_zero_bytes`,
+//!    `volatile_zero_vec_capacity`, `absorb_rate_block`, and `extract_rate_block`
+//!    (followed by `compiler_fence(Ordering::SeqCst)`) to guarantee stack temporaries
+//!    and full heap capacities (`0..vec.capacity()`) are scrubbed before deallocation.
+//! 2. **Filesystem TOCTOU Pinning (`openat` / `fstatat` / `readlinkat` & `GetFileInformationByHandle`)**:
+//!    Used on Unix to anchor directory traversal and file access to opened directory file
+//!    descriptors with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` and `AT_SYMLINK_NOFOLLOW`,
+//!    and on Windows to verify `FILE_FLAG_OPEN_REPARSE_POINT` handles via `GetFileInformationByHandle`.
+
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::fmt;
@@ -12,27 +27,24 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
 
-const INTERNAL_HASH_HEX_LEN: usize = 128;                                                     
-const MIN_CHECK_HEX_LEN: usize = 64;                                                            
-const MAX_OUTPUT_HEX_LEN: usize = 1_048_576;                          
-const READ_BUF_SIZE: usize = 65_536;                                     
-const DEFAULT_MAX_DEPTH: usize = 64;                                           
+const INTERNAL_HASH_HEX_LEN: usize = 128;
+const MIN_CHECK_HEX_LEN: usize = 64;
+const MAX_OUTPUT_HEX_LEN: usize = 1_048_576;
+const READ_BUF_SIZE: usize = 65_536;
+const DEFAULT_MAX_DEPTH: usize = 64;
 
-                                                                
-pub const OBJ_DOMAIN_FILE_DATA: u8 = 0x00;                                      
-pub const OBJ_DOMAIN_MERKLE_LEAF: u8 = 0x01;                                    
-pub const OBJ_DOMAIN_MERKLE_NODE: u8 = 0x02;                                      
-pub const OBJ_DOMAIN_DIR_ROOT: u8 = 0x03;                                        
+pub const OBJ_DOMAIN_FILE_DATA: u8 = 0x00;
+pub const OBJ_DOMAIN_MERKLE_LEAF: u8 = 0x01;
+pub const OBJ_DOMAIN_MERKLE_NODE: u8 = 0x02;
+pub const OBJ_DOMAIN_DIR_ROOT: u8 = 0x03;
 
-                                                                                         
 const STANDARD_RATE_WORDS: usize = 9;
-const STANDARD_BLOCK: usize = STANDARD_RATE_WORDS * 8;            
-const DOMAIN_STANDARD: u8 = 0x0A;                                            
+const STANDARD_BLOCK: usize = STANDARD_RATE_WORDS * 8;
+const DOMAIN_STANDARD: u8 = 0x0A;
 
-                                                                                       
 const PARANOID_RATE_WORDS: usize = 1;
-const PARANOID_BLOCK: usize = PARANOID_RATE_WORDS * 8;           
-const DOMAIN_PARANOID: u8 = 0x06;                                            
+const PARANOID_BLOCK: usize = PARANOID_RATE_WORDS * 8;
+const DOMAIN_PARANOID: u8 = 0x06;
 
 const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_GREEN: &str = "\x1b[32m";
@@ -40,7 +52,6 @@ const COLOR_RED: &str = "\x1b[31m";
 const COLOR_CYAN: &str = "\x1b[36m";
 const COLOR_YELLOW: &str = "\x1b[33m";
 
-                                                         
 const KECCAK_RC: [u64; 24] = [
     0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
     0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
@@ -50,18 +61,14 @@ const KECCAK_RC: [u64; 24] = [
     0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 ];
 
-                                               
 const KECCAK_RHO: [[u32; 5]; 5] = [
-    [ 0, 36,  3, 41, 18],                   
-    [ 1, 44, 10, 45,  2],                   
-    [62,  6, 43, 15, 61],                   
-    [28, 55, 25, 21, 56],                   
-    [27, 20, 39,  8, 14],                   
+    [ 0, 36,  3, 41, 18],
+    [ 1, 44, 10, 45,  2],
+    [62,  6, 43, 15, 61],
+    [28, 55, 25, 21, 56],
+    [27, 20, 39,  8, 14],
 ];
 
-                                                                           
-                                                          
-                                                                           
 #[cfg(unix)]
 #[allow(non_camel_case_types, dead_code)]
 mod libc {
@@ -274,9 +281,6 @@ mod win_ffi {
     }
 }
 
-                                                                           
-                                                                        
-                                                                           
 #[allow(unsafe_code)]
 fn volatile_zero_u64_grid(grid: &mut [[u64; 5]; 5]) {
     for row in grid.iter_mut() {
@@ -455,15 +459,11 @@ pub fn sanitize_path_display(path: &Path) -> String {
     sanitize_display(&path.to_string_lossy())
 }
 
-                                                                           
-                                                                         
-                                                                           
 fn permute_state(state: &mut [[u64; 5]; 5]) {
     let mut c = [0u64; 5];
     let mut b = [[0u64; 5]; 5];
 
     for round in 0..24 {
-                                                             
         for x in 0..5 {
             c[x] = state[x][0] ^ state[x][1] ^ state[x][2] ^ state[x][3] ^ state[x][4];
         }
@@ -474,21 +474,18 @@ fn permute_state(state: &mut [[u64; 5]; 5]) {
             }
         }
 
-                                                                             
         for x in 0..5 {
             for y in 0..5 {
                 b[y][(2 * x + 3 * y) % 5] = state[x][y].rotate_left(KECCAK_RHO[x][y]);
             }
         }
 
-                                                        
         for x in 0..5 {
             for y in 0..5 {
                 state[x][y] = b[x][y] ^ ((!b[(x + 1) % 5][y]) & b[(x + 2) % 5][y]);
             }
         }
 
-                                                              
         state[0][0] ^= KECCAK_RC[round];
     }
 
@@ -496,9 +493,6 @@ fn permute_state(state: &mut [[u64; 5]; 5]) {
     volatile_zero_u64_grid(&mut b);
 }
 
-                                                                           
-                                                                         
-                                                                           
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Paranoid,
@@ -596,8 +590,6 @@ impl IthHasher {
     #[inline]
     #[allow(unsafe_code)]
     fn absorb_rate_block(&mut self, block: &[u8]) {
-                                                                             
-                                          
         let mut word_bytes = ZeroizingBuf::<8>::new();
         let mut lane_val: u64 = 0;
         for i in 0..self.rate_words {
@@ -619,7 +611,6 @@ impl IthHasher {
     #[inline]
     #[allow(unsafe_code)]
     fn extract_rate_block(&mut self) {
-                                                                                 
         let mut lane_val: u64 = 0;
         for i in 0..self.rate_words {
             let x = i % 5;
@@ -743,9 +734,6 @@ impl Drop for IthHasher {
     }
 }
 
-                                                                           
-                                                           
-                                                                           
 pub fn hash_domain_bytes_xof(
     profile: Profile,
     obj_domain: u8,
@@ -893,10 +881,6 @@ fn hash_open_file_xof(
             )
         })?;
 
-                                                                               
-                                                                                       
-                                                                                  
-                                   
         hasher.absorb(&read_buf.0[..bytes_read]);
 
         if bytes_read < READ_BUF_SIZE {
@@ -930,9 +914,6 @@ fn run_hash(
     get_internal_tools_xof(profile, file_path, char_len)
 }
 
-                                                                           
-                                                           
-                                                                           
 /// Encodes path components unambiguously without normalizing separators or losing non-UTF-8 bytes:
 /// `[component_count: u64 LE] ([component_len: u64 LE][raw_os_str_bytes])*`
 fn encode_path_components(path: &Path, out: &mut Vec<u8>) {
@@ -1148,7 +1129,6 @@ fn list_pinned_dir_names(dir_file: &File, fallback_path: &Path) -> io::Result<Ve
         }
     }
 
-                                                                                                       
     let fd_meta = dir_file.metadata()?;
     let path_meta = fs::symlink_metadata(fallback_path)?;
     if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
@@ -1214,7 +1194,6 @@ fn collect_directory_entries(
                 let mut sorted_names = list_pinned_dir_names(&dir_file, &display_path)?;
                 sorted_names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
 
-                                                                                                       
                 for entry_name in sorted_names.into_iter().rev() {
                     let rel_path = if rel_dir.as_os_str().is_empty() {
                         PathBuf::from(&entry_name)
@@ -1283,7 +1262,6 @@ fn collect_directory_entries(
 
                 if file_kind == libc::S_IFLNK {
                     stats.symlink_count += 1;
-                                                                                                                      
                     let target = read_link_at(parent_dir.as_raw_fd(), &c_name)?;
                     let target_bytes = target.as_encoded_bytes();
 
@@ -1481,7 +1459,6 @@ fn collect_directory_entries(
                         .cmp(b.file_name().as_encoded_bytes())
                 });
 
-                                                                                                       
                 for entry in sorted_entries.into_iter().rev() {
                     stack.push(WorkItem::Entry { entry, depth });
                 }
@@ -1496,7 +1473,6 @@ fn collect_directory_entries(
 
                 if file_type.is_symlink() {
                     stats.symlink_count += 1;
-                                                                            
                     let target = fs::read_link(&path)?;
                     let target_bytes = target.as_os_str().as_encoded_bytes();
 
@@ -1620,8 +1596,6 @@ fn compute_merkle_root(
         );
     }
 
-                                                                                       
-                                                                            
     let mut current_level: Vec<ZeroizingString> = hashes
         .into_iter()
         .map(|entry_hash| {
@@ -1635,7 +1609,6 @@ fn compute_merkle_root(
         })
         .collect();
 
-                                                                                                 
     if current_level.len() == 1 {
         let single = current_level.remove(0);
         let single_combined = ZeroizingString::new(format!("NODE_ODD:{}", single.as_str()));
@@ -1680,7 +1653,6 @@ fn compute_merkle_root(
         current_level = next_level;
     }
 
-                                                                                                          
     let root = current_level.remove(0);
     let root_payload = ZeroizingString::new(format!("ROOT_FINAL:{}:{}", leaf_count, root.as_str()));
     hash_domain_bytes_xof(
@@ -1691,9 +1663,6 @@ fn compute_merkle_root(
     )
 }
 
-                                                                           
-                                       
-                                                                           
 fn is_valid_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1784,7 +1753,6 @@ fn main() {
         return;
     }
 
-                                                      
     let mut mode: &str = "paranoid";
     let mut folder_mode = false;
     let mut merkle_mode = false;
@@ -1898,7 +1866,6 @@ fn main() {
     let char_len: usize;
 
     if check_mode {
-                                                          
         if positional.len() != 2 {
             eprintln!(
                 "{}Error: /check requires exact positional arguments: <path> <expected_hash>{}",
@@ -1936,8 +1903,6 @@ fn main() {
             std::process::exit(1);
         }
 
-                                                                                        
-                                                                      
         let required_len = explicit_len.unwrap_or(INTERNAL_HASH_HEX_LEN);
         if expected_str.len() != required_len {
             if explicit_len.is_some() {
@@ -1974,7 +1939,6 @@ fn main() {
             std::process::exit(1);
         }
 
-                                                                                                 
         target_path = PathBuf::from(&positional[0]);
         expected_hash = None;
 

@@ -1,4 +1,3 @@
-// hash-engine.rs  —  compile: rustc -O hash-engine.rs
 use std::collections::BTreeSet;
 use std::convert::TryFrom;
 use std::env;
@@ -13,8 +12,6 @@ const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const O_NONBLOCK: i32 = 0x0004;
 
-// O_NOFOLLOW / O_CLOEXEC are re-applied at open() time so a symlink swapped in
-// between the lstat check and the open (TOCTOU) cannot be followed.
 #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
@@ -95,7 +92,6 @@ fn read_regular_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself instead of following it; rejected below.
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(path)?;
@@ -117,8 +113,6 @@ fn read_regular_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
         ));
     }
 
-    // Allocate exactly once, fallibly: growing through repeated reallocation would
-    // otherwise abort the process on a huge (or size-lying) input.
     let capacity = usize::try_from(meta.len()).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "file is too large to address on this platform")
     })?;
@@ -129,9 +123,6 @@ fn read_regular_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  Small byte readers (bounds-checked, overflow-safe, no unsafe)
-// ═══════════════════════════════════════════════════════════════════════
 
 fn ru16(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o.checked_add(2)?).map(|s| u16::from_le_bytes([s[0], s[1]]))
@@ -215,9 +206,6 @@ fn slice(b: &[u8], off: u64, len: u64) -> Option<&[u8]> {
     b.get(s..e)
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  Streaming SHA-256 (RFC 6234), zero allocations, no external crates
-// ═══════════════════════════════════════════════════════════════════════
 
 const K: [u32; 64] = [
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -337,9 +325,6 @@ impl Sha256 {
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  Findings container (stores raw bytes to prevent UTF-8 lossy collisions)
-// ═══════════════════════════════════════════════════════════════════════
 
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 enum ImportEntry {
@@ -390,14 +375,11 @@ struct Findings {
     rdata_strings: BTreeSet<String>,
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  ELF parser
-// ═══════════════════════════════════════════════════════════════════════
 
 fn parse_elf(data: &[u8]) -> Option<Findings> {
     if data.len() < 64 || !data.starts_with(b"\x7fELF") { return None; }
-    let class = data[4]; // 1=32, 2=64
-    let enc   = data[5]; // 1=LE, 2=BE
+    let class = data[4];
+    let enc   = data[5];
     if (class != 1 && class != 2) || (enc != 1 && enc != 2) { return None; }
     let is64  = class == 2;
     let is_le = enc == 1;
@@ -472,7 +454,6 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
         });
     }
 
-    // ── .comment (compiler fingerprints) ──────────────────────────────
     for (i, name) in names.iter().enumerate() {
         if name.as_slice() == b".comment" {
             if let Some(seg) = slice(data, secs[i].2, secs[i].3) {
@@ -485,7 +466,6 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
         }
     }
 
-    // ── .dynstr & .dynamic → DT_NEEDED libraries ─────────────────────
     let dynstr_data = names.iter().position(|n| n.as_slice() == b".dynstr")
         .and_then(|i| slice(data, secs[i].2, secs[i].3));
 
@@ -501,8 +481,8 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
             let tag = if is64 { rd!(64, b) } else { rd!(32, b) as u64 };
             let val = if is64 { rd!(64, b.checked_add(8)?) } else { rd!(32, b.checked_add(4)?) as u64 };
             match tag {
-                0 => break, // DT_NULL
-                1 => if let Some(sd) = dynstr_data { // DT_NEEDED
+                0 => break,
+                1 => if let Some(sd) = dynstr_data {
                     if let Some(val_usize) = usize::try_from(val).ok() {
                         if let Some(lib) = read_cbytes_budgeted(sd, val_usize, &mut budget) {
                             f.imports.insert(ImportEntry::ElfNeededLib(lib));
@@ -514,9 +494,8 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
         }
     }
 
-    // ── symbol tables ─────────────────────────────────────────────────
     for &(_, sh_type, sh_off, sh_size, sh_entsize, sh_link, _sh_flags) in &secs {
-        if sh_type != 2 && sh_type != 11 { continue; } // SYMTAB | DYNSYM
+        if sh_type != 2 && sh_type != 11 { continue; }
         let strtab = secs.get(sh_link as usize)?;
         let sd = slice(data, strtab.2, strtab.3)?;
         let entsize = if sh_entsize > 0 { sh_entsize } else { if is64 { 24 } else { 16 } };
@@ -537,8 +516,8 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
             };
             let Some(sym) = read_cbytes_budgeted(sd, st_name as usize, &mut budget) else { continue };
             let (bind, typ) = (st_info >> 4, st_info & 0xf);
-            let global = bind == 1 || bind == 2;   // GLOBAL | WEAK
-            let exportable = typ == 1 || typ == 2; // OBJECT | FUNC
+            let global = bind == 1 || bind == 2;
+            let exportable = typ == 1 || typ == 2;
             if st_shndx == 0 && global {
                 f.imports.insert(ImportEntry::ElfSymbol(sym));
             } else if st_shndx != 0 && global && exportable {
@@ -550,9 +529,6 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
     Some(f)
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  PE parser
-// ═══════════════════════════════════════════════════════════════════════
 
 #[derive(Clone)]
 struct PeSection {
@@ -595,7 +571,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         _ => return None,
     };
 
-    // ── section table ─────────────────────────────────────────────────
     let sec_tab = opt.checked_add(opt_size)?;
     let mut secs: Vec<PeSection> = Vec::with_capacity(num_sections);
     for i in 0..num_sections {
@@ -628,7 +603,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         });
     }
 
-    // ── import directory (index 1) ────────────────────────────────────
     let imp_rva = opt.checked_add(dd_off).and_then(|o| o.checked_add(8)).and_then(|o| ru32(data, o)).unwrap_or(0);
     if imp_rva != 0 {
         if let Some(mut id_off) = rva_to_off(&secs, imp_rva) {
@@ -640,7 +614,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
                 let iat  = id_off.checked_add(16).and_then(|o| ru32(data, o)).unwrap_or(0);
                 if ilt == 0 && name == 0 && iat == 0 { break; }
 
-                // Canonicalize DLL name to ASCII lowercase (Windows loader is case-insensitive)
                 let dll_lower: Vec<u8> = rva_to_off(&secs, name)
                     .and_then(|o| read_cbytes_budgeted(data, o, &mut budget))
                     .map(|mut b| { b.make_ascii_lowercase(); b })
@@ -692,7 +665,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         }
     }
 
-    // ── export directory (index 0) ────────────────────────────────────
     let exp_rva = opt.checked_add(dd_off).and_then(|o| ru32(data, o)).unwrap_or(0);
     if exp_rva != 0 {
         if let Some(eo) = rva_to_off(&secs, exp_rva) {
@@ -714,9 +686,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         }
     }
 
-    // ── language-artifact strings in .rdata/.rodata ───────────────────
-    // Only matches are retained, and the count is capped so a crafted section full of
-    // matching tokens cannot grow the set without bound.
     const MAX_RDATA_STRINGS: usize = 65_536;
     const MARKERS: [&str; 7] = ["rustc", "golang", "go.buildinfo", "msvc", "clang", "gcc ", "go1."];
     for s in &secs {
@@ -737,9 +706,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
     Some(f)
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  String extraction helper
-// ═══════════════════════════════════════════════════════════════════════
 
 /// Streams ASCII string runs of at least `min_len` bytes to `emit` instead of
 /// materialising every candidate. A section full of printables would otherwise
@@ -752,7 +718,6 @@ fn for_each_ascii_string(data: &[u8], min_len: usize, mut emit: impl FnMut(&str)
             continue;
         }
         if i - start >= min_len {
-            // Runs are made of ASCII graphic bytes and spaces only, so they are valid UTF-8.
             if let Ok(s) = std::str::from_utf8(&data[start..i]) {
                 emit(s);
             }
@@ -768,9 +733,6 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  Language fingerprinting (saturating arithmetic prevents overflow)
-// ═══════════════════════════════════════════════════════════════════════
 
 fn is_rust_legacy(s: &str) -> bool {
     s.starts_with("_ZN") && s.ends_with('E') && s.contains("17h")
@@ -794,7 +756,6 @@ fn detect_language(f: &Findings) -> String {
         }
     };
 
-    // 1. .comment section strings (ELF)
     for c in &f.comments {
         let lc = String::from_utf8_lossy(c).to_lowercase();
         if lc.contains("rustc")                        { add("Rust", 100); }
@@ -804,7 +765,6 @@ fn detect_language(f: &Findings) -> String {
         if lc.contains("msvc") || lc.contains("microsoft") { add("C", 20); add("C++", 20); }
     }
 
-    // 2. Symbol mangling patterns
     let sym_strings = f.exports.iter()
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .chain(f.imports.iter().map(|i| i.display()));
@@ -820,7 +780,6 @@ fn detect_language(f: &Findings) -> String {
         if lc.contains("__cxa_") || lc.contains("operator new") { add("C++", 40); }
     }
 
-    // 3. Import library dependencies
     for imp in &f.imports {
         let lc = imp.display().to_lowercase();
         if lc.contains("vcruntime") || lc.contains("msvcp") || lc.contains("ucrtbase") {
@@ -831,14 +790,12 @@ fn detect_language(f: &Findings) -> String {
         if lc.contains("libgo") || lc.contains("golang")       { add("Go", 60); }
     }
 
-    // 4. Section names
     for s in &f.sections {
         let n = s.name.as_slice();
         if n == b".note.go.buildid" || n == b".gopclntab" { add("Go", 100); }
         if n == b".rustc"                                 { add("Rust", 100); }
     }
 
-    // 5. Artifact strings in PE .rdata
     for s in &f.rdata_strings {
         let lc = s.to_lowercase();
         if lc.contains("rustc") || lc.contains("__rust")        { add("Rust", 60); }
@@ -852,20 +809,15 @@ fn detect_language(f: &Findings) -> String {
         .unwrap_or_else(|| "Unknown".into())
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  Canonical, collision-resistant structural hash (TLV encoded)
-// ═══════════════════════════════════════════════════════════════════════
 
 fn structural_hash(f: &Findings, lang: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
 
-    // Domain separation tag + version
     hasher.update_len_prefixed(b"ith-structural-hash-v3");
     hasher.update_len_prefixed(f.format.as_bytes());
     hasher.update_len_prefixed(f.arch.as_bytes());
     hasher.update_len_prefixed(lang.as_bytes());
 
-    // 1. Imports (count-prefixed, type-tagged, and length-prefixed per field)
     hasher.update_u64(f.imports.len() as u64);
     for imp in &f.imports {
         match imp {
@@ -890,13 +842,11 @@ fn structural_hash(f: &Findings, lang: &str) -> [u8; 32] {
         }
     }
 
-    // 2. Exports (count-prefixed + length-prefixed raw bytes)
     hasher.update_u64(f.exports.len() as u64);
     for exp in &f.exports {
         hasher.update_len_prefixed(exp);
     }
 
-    // 3. Sections (count-prefixed; name + loader-visible attributes)
     hasher.update_u64(f.sections.len() as u64);
     for sec in &f.sections {
         hasher.update_len_prefixed(&sec.name);
@@ -908,12 +858,8 @@ fn structural_hash(f: &Findings, lang: &str) -> [u8; 32] {
     hasher.finalize()
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  main
-// ═══════════════════════════════════════════════════════════════════════
 
 fn main() {
-    // `env::args()` panics on non-UTF-8 arguments; binary paths must tolerate them.
     let mut raw_args = env::args_os();
     let program = raw_args
         .next()

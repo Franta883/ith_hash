@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const STATE_WORDS: usize = 25; // 1600 bits total state (25 * 64-bit words)
-const CHUNK_SIZE_1MB: usize = 1_048_576; // 1 MB fixed leaf chunk size
+const STATE_WORDS: usize = 25;
+const CHUNK_SIZE_1MB: usize = 1_048_576;
 const MAX_WORKER_THREADS: usize = 32;
 
 const DOMAIN_LEAF: u8 = 0x00;
@@ -27,8 +27,6 @@ const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const O_NONBLOCK: i32 = 0x0004;
 
-// O_NOFOLLOW / O_CLOEXEC are re-applied at open() time so a symlink cannot be
-// swapped in between the lstat check and the open (TOCTOU).
 #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
@@ -108,7 +106,6 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself instead of following it; rejected below.
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(file_path)?;
@@ -160,9 +157,6 @@ impl SpongeConfig {
     }
 }
 
-// ========================================================================
-//  Core Permutation Matrix f (v2.1.0 Architecture)
-// ========================================================================
 /// Keccak rho rotation offsets in the state index order used below.
 const RHO_CONSTANTS: [u32; 25] = [
     0,  1,  62, 28, 27,
@@ -174,7 +168,6 @@ const RHO_CONSTANTS: [u32; 25] = [
 
 fn permute_state(state: &mut [u64; STATE_WORDS]) {
     for round in 1..=24u32 {
-        // 1. Bijective Theta Layer
         let mut c_parity = [0u64; 5];
         for i in 0..5 {
             c_parity[i] = state[i] ^ state[i + 5] ^ state[i + 10] ^ state[i + 15] ^ state[i + 20];
@@ -186,7 +179,6 @@ fn permute_state(state: &mut [u64; STATE_WORDS]) {
             }
         }
 
-        // 2. Rho Diffusion & 2D Keccak Pi Shuffle Layer: (x, y) -> (y, (2x + 3y) % 5)
         let mut advanced_state = [0u64; STATE_WORDS];
         for i in 0..STATE_WORDS {
             let x = i % 5;
@@ -198,7 +190,6 @@ fn permute_state(state: &mut [u64; STATE_WORDS]) {
         }
         *state = advanced_state;
 
-        // 3. Non-Linear Quadratic Chi Layer
         let mut chi_state = [0u64; STATE_WORDS];
         for i in 0..STATE_WORDS {
             let s1 = state[(i + 1) % STATE_WORDS];
@@ -207,7 +198,6 @@ fn permute_state(state: &mut [u64; STATE_WORDS]) {
         }
         *state = chi_state;
 
-        // 4. Asymmetrical Round Constant Injection
         let r = round as u64;
         let base_constant = 0x9e3779b97f4a7c15u64.rotate_left(round) ^ (r << 48) ^ (!r);
         for i in 0..STATE_WORDS {
@@ -219,9 +209,6 @@ fn permute_state(state: &mut [u64; STATE_WORDS]) {
     }
 }
 
-// ========================================================================
-//  Dynamic Sponge Absorption & Squeezing Engine
-// ========================================================================
 fn absorb_block(state: &mut [u64; STATE_WORDS], block: &[u8], rate_words: usize) {
     for i in 0..rate_words {
         let start = i * 8;
@@ -242,10 +229,8 @@ const MAX_BLOCK_BYTES: usize = 72;
 const MIN_CAPACITY_BITS: usize = 1024;
 const MAX_RATE_WORDS: usize = STATE_WORDS - MIN_CAPACITY_BITS / 64;
 
-// Handles exact boundary when b_len == block_size at the end of payload
 fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32] {
     let mut state: [u64; STATE_WORDS] = [0; STATE_WORDS];
-    // Clamp so a caller-constructed SpongeConfig can never index out of bounds.
     debug_assert!(
         config.capacity_bits >= MIN_CAPACITY_BITS,
         "SpongeConfig capacity is below the {MIN_CAPACITY_BITS}-bit floor"
@@ -260,8 +245,6 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
     let mut is_first_block = true;
 
     loop {
-        // Hot path: the block buffer must live on the stack. A heap allocation per
-        // absorbed block made leaf hashing allocation-bound.
         let mut block_data = [0u8; MAX_BLOCK_BYTES];
         let mut b_len = 0;
 
@@ -278,10 +261,8 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
         }
 
         if b_len == block_size {
-            // Absorb full rate block; loop continues to either read more payload or pad an empty block
             absorb_block(&mut state, &block_data[..block_size], rate_words);
         } else {
-            // b_len is strictly less than block_size, safe to place 0x01 padding bit
             block_data[b_len] |= 0x01;
 
             if b_len < block_size - 1 {
@@ -297,7 +278,6 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
         }
     }
 
-    // Squeeze 32 bytes (4 words total)
     let mut out = [0u8; 32];
     let mut bytes_squeezed = 0;
 
@@ -319,7 +299,6 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
     out
 }
 
-// Low-level internal pairwise node hash (Domain Prefix 0x01)
 fn hash_internal_node(
     data1: &[u8; 32],
     data2: &[u8; 32],
@@ -331,17 +310,14 @@ fn hash_internal_node(
     hash_with_domain(DOMAIN_INTERNAL_PAIR, &combined, config)
 }
 
-// Odd singleton promotion hash without self-duplication (Domain Prefix 0x02)
 fn hash_odd_node(data: &[u8; 32], config: SpongeConfig) -> [u8; 32] {
     hash_with_domain(DOMAIN_INTERNAL_ODD, data, config)
 }
 
-// Ingests raw leaf chunks data using domain prefix separation 0x00
 fn hash_leaf_chunk(data: &[u8], config: SpongeConfig) -> [u8; 32] {
     hash_with_domain(DOMAIN_LEAF, data, config)
 }
 
-// Finalizes root hash by binding exact file_size and total_chunks (Domain Prefix 0x03)
 fn finalize_root_hash(
     tree_root: &[u8; 32],
     file_size: u64,
@@ -355,9 +331,6 @@ fn finalize_root_hash(
     hash_with_domain(DOMAIN_ROOT_FINAL, &payload, config)
 }
 
-// Reads an exact slice via positioned I/O, propagating any I/O error or unexpected EOF.
-// Positioned reads keep the shared handle immutable, so workers never serialise on a
-// seek+read critical section (a shared cursor would make the ~1 MB reads mutually exclusive).
 fn read_chunk_exact(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     let mut total_read = 0;
     while total_read < buf.len() {
@@ -419,8 +392,6 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
         )
     })?;
 
-    // Fallible allocation: a huge sparse file must fail cleanly instead of aborting
-    // the process through an out-of-memory allocation.
     let mut leaves_vec: Vec<[u8; 32]> = Vec::new();
     leaves_vec.try_reserve_exact(num_chunks_usize).map_err(|_| {
         io::Error::new(
@@ -430,7 +401,6 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
     })?;
     leaves_vec.resize(num_chunks_usize, [0u8; 32]);
     let leaves = Arc::new(Mutex::new(leaves_vec));
-    // Immutable shared handle: only positioned reads are issued from workers.
     let file_arc = Arc::new(file);
     let next_chunk = Arc::new(AtomicU64::new(0));
     let abort_flag = Arc::new(AtomicBool::new(false));
@@ -443,7 +413,6 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
 
     let mut workers = Vec::with_capacity(worker_count);
 
-    // PHASE 1: Bounded multi-threaded leaf hashing with per-worker buffer reuse
     for _ in 0..worker_count {
         let file_clone = Arc::clone(&file_arc);
         let leaves_clone = Arc::clone(&leaves);
@@ -510,7 +479,6 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
         return Err(err);
     }
 
-    // PHASE 2: Pairwise Reduction Tree Collapse (CVE-2012-2459 hardened)
     let mut current_level = Arc::try_unwrap(leaves)
         .map_err(|_| io::Error::new(ErrorKind::Other, "worker threads still hold Arc reference"))?
         .into_inner()
@@ -526,7 +494,6 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
                     hash_internal_node(&current_level[i], &current_level[i + 1], config);
                 next_level.push(node_hash);
             } else {
-                // Never duplicate odd trailing nodes; domain-separate with 0x02
                 let node_hash = hash_odd_node(&current_level[i], config);
                 next_level.push(node_hash);
             }
@@ -540,7 +507,6 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
 }
 
 fn main() {
-    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if raw_args.is_empty() {
         println!("--- ITH-Tree: Parallel Merkle Tree Engine ---");
@@ -568,7 +534,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Re-join unquoted multi-word paths, never requiring the path itself to be UTF-8.
     let mut raw_path = OsString::new();
     for (i, part) in path_parts.iter().enumerate() {
         if i > 0 {
