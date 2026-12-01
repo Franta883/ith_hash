@@ -39,9 +39,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
-/// plus Unicode bidi-override / format characters as `\u{NNNN}`, so attacker-controlled
-/// file names cannot inject ANSI escape sequences or visually reorder output.
 fn sanitize_display(input: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
@@ -61,16 +58,10 @@ fn sanitize_display(input: &str) -> String {
     out
 }
 
-/// Renders an untrusted filesystem path for console output.
 fn sanitize_path(path: &Path) -> String {
     sanitize_display(&path.to_string_lossy())
 }
 
-/// Opens a path only if it is a regular file, refusing symlinks and special files.
-/// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
-/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection), not only by the
-/// preceding `lstat`, so a symlink swapped in between the two cannot be followed.
-/// `O_NONBLOCK` also keeps a FIFO or device from blocking the open indefinitely.
 fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     let sym_meta = std::fs::symlink_metadata(file_path)?;
     if sym_meta.file_type().is_symlink() {
@@ -138,7 +129,6 @@ const fn generate_gear_matrix() -> [u64; 256] {
 
 const GEAR_MATRIX: [u64; 256] = generate_gear_matrix();
 
-/// Incremental per-chunk state to support constant-memory streaming.
 struct ChunkState {
     fnv_hash: u32,
     counts: [u64; 256],
@@ -168,9 +158,7 @@ impl ChunkState {
         self.len = 0;
     }
 
-    /// Mixes all 32 bits via a MurmurHash3-style avalanche finalizer before
-    /// XOR-folding into a 6-bit Base64 character index.
-    fn finalize_base64_char(&self) -> char {
+            fn finalize_base64_char(&self) -> char {
         let mut h = self.fnv_hash;
         h ^= h >> 16;
         h = h.wrapping_mul(0x85eb_ca6b);
@@ -182,8 +170,7 @@ impl ChunkState {
         BASE64_CHARS[folded as usize] as char
     }
 
-    /// Computes Shannon entropy directly from the byte frequency table.
-    fn finalize_entropy_char(&self) -> char {
+        fn finalize_entropy_char(&self) -> char {
         if self.len == 0 {
             return '0';
         }

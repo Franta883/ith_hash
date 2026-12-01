@@ -1,6 +1,3 @@
-//! Spectral-Entropy Lattice Hash (SELH v2.1 - Hardened) Engine
-//! Decoupled Noiseless Topology + Thermometer Encoding for <2% Fuzzy Hamming Distance.
-
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -45,9 +42,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
-/// plus Unicode bidi-override / format characters as `\u{NNNN}`, so attacker-controlled
-/// file names cannot inject ANSI escape sequences or visually reorder surrounding output.
 fn sanitize_display(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -68,17 +62,10 @@ fn sanitize_display(input: &str) -> String {
     out
 }
 
-/// Renders an untrusted filesystem path for console output.
 fn sanitize_path(path: &std::path::Path) -> String {
     sanitize_display(&path.to_string_lossy())
 }
 
-/// Opens a path only if it is a regular file, refusing symlinks and special files.
-/// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
-/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection), not only by the
-/// preceding `lstat`, so a symlink swapped in between the two cannot be followed.
-/// `O_NONBLOCK` prevents an indefinite hang (`/dev/zero`) and the opened descriptor
-/// is re-validated before any byte is read.
 fn open_regular_file_no_follow(file_path: &std::path::Path) -> io::Result<File> {
     let sym_meta = std::fs::symlink_metadata(file_path)?;
     if sym_meta.file_type().is_symlink() {
@@ -211,12 +198,8 @@ fn mod_mul(a: u64, b: u64) -> u64 {
 }
 
 
-/// Number of trailing bytes folded into the local boundary tag.
 const GEAR_BYTES: usize = 8;
 
-/// Incrementally maintains Σ c·log2(c) for a 32-byte sub-window. Recomputing the
-/// sum by scanning all 256 buckets of both windows for every input byte cost 512
-/// iterations per byte; a single ±1 update is O(1) and numerically identical.
 #[inline]
 fn entropy_apply(sum: &mut u64, bucket: &mut usize, entering: bool) {
     let old = (*bucket).min(64);
@@ -300,7 +283,6 @@ pub fn dynamic_entropy_chunking(data: &[u8]) -> Vec<&[u8]> {
 }
 
 
-/// Used for the fuzzy topology path (smooth accumulation)
 fn quantize_chunk_fuzzy(chunk: &[u8]) -> [u64; N] {
     let mut vec = [0u64; N];
     for (idx, &byte) in chunk.iter().enumerate() {
@@ -309,7 +291,6 @@ fn quantize_chunk_fuzzy(chunk: &[u8]) -> [u64; N] {
     vec
 }
 
-/// Position-dependent nonlinear quantization for the cryptographic SIS lattice path
 fn quantize_chunk_crypto(chunk: &[u8], chunk_idx: u64) -> [u64; N] {
     let mut vec = [0u64; N];
     let mut state = 0x6A09_E667_F3BC_C908u64 ^ chunk_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -371,14 +352,11 @@ fn public_matrix_a(i: usize, j: usize) -> u64 {
     ((z ^ (z >> 31)) % (Q - 1)) + 1
 }
 
-/// Low-weight local coupling coefficient (values 1..=4) derived from A's low bits.
 #[inline]
 fn local_matrix_a(a: u64) -> u64 {
     (a & 0x03) + 1
 }
 
-/// A is a pure function of (i, j); it used to be evaluated twice per pair for every
-/// chunk (2 x 4096 SplitMix mixes plus two 64-bit divisions per chunk). Build it once.
 fn matrix_a_table() -> &'static [[u64; N]; N] {
     static TABLE: std::sync::OnceLock<Box<[[u64; N]; N]>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -418,7 +396,6 @@ fn lattice_project_dual(
     (sis_digest, clean_topo)
 }
 
-/// 1024-bit Cryptographic Sponge with 512-bit Rate (state[0..8]) and 512-bit Capacity (state[8..16])
 struct HardenedLatticeSponge {
     state: [u64; 16],
 }
@@ -432,8 +409,7 @@ impl HardenedLatticeSponge {
         Self { state }
     }
 
-    /// Invertible (bijective) 12-round ARX + Feistel permutation over 16 x 64-bit words
-    fn permute(&mut self) {
+        fn permute(&mut self) {
         for &rc in &ROUND_CONSTANTS {
             self.state[0] ^= rc;
             self.state[8] = self.state[8].wrapping_add(rc);
@@ -462,9 +438,7 @@ impl HardenedLatticeSponge {
         }
     }
 
-    /// Absorbs arbitrary byte slices into the 512-bit Rate (state[0..8]) with 10*1 padding.
-    /// Capacity (state[8..16]) is strictly isolated from direct input injection.
-    fn absorb_bytes_padded(&mut self, data: &[u8], chunk_idx: u64) {
+            fn absorb_bytes_padded(&mut self, data: &[u8], chunk_idx: u64) {
         self.state[8] ^= DOMAIN_CHUNK_DATA;
         self.state[9] ^= chunk_idx;
         self.state[10] ^= data.len() as u64;
@@ -491,8 +465,7 @@ impl HardenedLatticeSponge {
         self.permute();
     }
 
-    /// Absorbs the 64-element lattice vector exclusively through the 8-word Rate (`state[0..8]`)
-    fn absorb_lattice(&mut self, lattice_vec: &[u64; N]) {
+        fn absorb_lattice(&mut self, lattice_vec: &[u64; N]) {
         self.state[8] ^= DOMAIN_LATTICE;
         for block in lattice_vec.chunks_exact(8) {
             for i in 0..8 {
@@ -502,8 +475,7 @@ impl HardenedLatticeSponge {
         }
     }
 
-    /// Finalizes the sponge and squeezes 64 bytes from the Rate (`state[0..8]`)
-    fn squeeze_64_bytes(&mut self, total_len: u64, total_chunks: u64) -> [u8; 64] {
+        fn squeeze_64_bytes(&mut self, total_len: u64, total_chunks: u64) -> [u8; 64] {
         self.state[8] ^= DOMAIN_FINALIZE;
         self.state[9] ^= total_len;
         self.state[10] ^= total_chunks;

@@ -47,9 +47,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
-/// plus Unicode bidi-override / format characters as `\u{NNNN}`, so attacker-controlled
-/// file names cannot inject ANSI escape sequences or visually reorder surrounding output.
 fn sanitize_display(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -70,17 +67,10 @@ fn sanitize_display(input: &str) -> String {
     out
 }
 
-/// Renders an untrusted filesystem path for console output.
 fn sanitize_path(path: &Path) -> String {
     sanitize_display(&path.to_string_lossy())
 }
 
-/// Opens a path only if it is a regular file, refusing symlinks and special files.
-/// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
-/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection) rather than only by
-/// the preceding `lstat`, so a symlink swapped in between the two cannot be followed.
-/// `O_NONBLOCK` prevents an indefinite hang if a FIFO is swapped in, and the opened
-/// descriptor is re-validated before any byte is read.
 fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     let sym_meta = fs::symlink_metadata(file_path)?;
     if sym_meta.file_type().is_symlink() {
@@ -138,8 +128,7 @@ pub struct SpongeConfig {
 }
 
 impl SpongeConfig {
-    /// Standard Mode: c = 1024 bits, r = 576 bits (9 words / 72 bytes)
-    pub fn standard() -> Self {
+        pub fn standard() -> Self {
         Self {
             capacity_bits: 1024,
             rate_words: 9,
@@ -147,8 +136,7 @@ impl SpongeConfig {
         }
     }
 
-    /// Boosted Capacity Mode (/boostc): c = 1536 bits, r = 64 bits (1 word / 8 bytes)
-    pub fn boosted() -> Self {
+        pub fn boosted() -> Self {
         Self {
             capacity_bits: 1536,
             rate_words: 1,
@@ -157,7 +145,6 @@ impl SpongeConfig {
     }
 }
 
-/// Keccak rho rotation offsets in the state index order used below.
 const RHO_CONSTANTS: [u32; 25] = [
     0,  1,  62, 28, 27,
     36, 44, 6,  55, 20,
@@ -219,13 +206,8 @@ fn absorb_block(state: &mut [u64; STATE_WORDS], block: &[u8], rate_words: usize)
     permute_state(state);
 }
 
-/// Largest supported sponge block (the standard profile: 9 rate words).
 const MAX_BLOCK_BYTES: usize = 72;
 
-/// Capacity floor, in bits: the rate may never grow so far that the state keeps less than
-/// this much capacity. `MAX_BLOCK_BYTES` already implies it (9 rate words of 25), but stating
-/// the invariant here means a future profile — or a hand-built `SpongeConfig` — cannot
-/// silently weaken the sponge.
 const MIN_CAPACITY_BITS: usize = 1024;
 const MAX_RATE_WORDS: usize = STATE_WORDS - MIN_CAPACITY_BITS / 64;
 

@@ -32,11 +32,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`,
-/// plus Unicode bidi-override / format characters as `\u{NNNN}`.
-/// Untrusted binary data (paths, symbol names, section names, embedded strings) is
-/// echoed to stdout, so raw escape sequences would allow terminal injection, and
-/// bidi formatting characters would allow visually reordering surrounding output.
 fn sanitize_display(input: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
@@ -56,17 +51,10 @@ fn sanitize_display(input: &str) -> String {
     out
 }
 
-/// Renders an untrusted filesystem path for console output.
 fn sanitize_path(path: &std::path::Path) -> String {
     sanitize_display(&path.to_string_lossy())
 }
 
-/// Reads a path only if it is a regular file, refusing symlinks and special files.
-/// The symlink check is enforced by the open() call itself (`O_NOFOLLOW` /
-/// `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-attribute rejection), so a symlink
-/// swapped in between the lstat check and the open cannot be followed. `O_NONBLOCK`
-/// keeps a FIFO/device from blocking the open forever, and the size observed at open
-/// time bounds both the read and the single, fallible allocation.
 fn read_regular_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
     let sym_meta = fs::symlink_metadata(path)?;
     if sym_meta.file_type().is_symlink() {
@@ -149,14 +137,8 @@ fn ru64b(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_be_bytes(a))
 }
 
-/// Reads a null-terminated byte slice without lossy UTF-8 conversion or arbitrary 4KB truncation.
-/// Caps individual symbol length at 1 MiB to prevent memory exhaustion on corrupted binaries.
 const MAX_SYM_LEN: usize = 1024 * 1024;
 
-/// Total bytes that may be scanned for null-terminated names. Every per-entry name
-/// lookup is individually bounded by `MAX_SYM_LEN`, but a crafted binary can point
-/// millions of entries at one long unterminated string table, turning the scan into
-/// O(entries x table_size) work. This budget makes the total strictly linear.
 const MAX_NAME_SCAN_BYTES: usize = 256 * 1024 * 1024;
 
 struct ScanBudget {
@@ -168,8 +150,7 @@ impl ScanBudget {
         Self { remaining: MAX_NAME_SCAN_BYTES }
     }
 
-    /// Charges `n` scanned bytes; returns false once the budget is exhausted.
-    fn charge(&mut self, n: usize) -> bool {
+        fn charge(&mut self, n: usize) -> bool {
         match self.remaining.checked_sub(n) {
             Some(rest) => {
                 self.remaining = rest;
@@ -187,8 +168,6 @@ impl ScanBudget {
     }
 }
 
-/// Reads a null-terminated byte string at `o`, charging the bytes it scanned against
-/// the global scan budget.
 fn read_cbytes_budgeted(b: &[u8], o: usize, budget: &mut ScanBudget) -> Option<Vec<u8>> {
     let s = b.get(o..)?;
     let limit = s.len().min(MAX_SYM_LEN);
@@ -291,9 +270,7 @@ impl Sha256 {
         }
     }
 
-    /// Feeds a 64-bit big-endian length prefix followed by the raw bytes.
-    /// Prevents all delimiter-injection and canonicalization collisions.
-    fn update_len_prefixed(&mut self, data: &[u8]) {
+            fn update_len_prefixed(&mut self, data: &[u8]) {
         let len = data.len() as u64;
         self.update(&len.to_be_bytes());
         self.update(data);
@@ -334,19 +311,12 @@ enum ImportEntry {
     PeOrdinal { dll_lower: Vec<u8>, ordinal: u64 },
 }
 
-/// Canonical section descriptor. The name alone is not enough: the loader decides what to
-/// map from the attributes, so two binaries that execute differently (same name, different
-/// permissions or extents; code injected into an existing section) must not share a
-/// structural hash.
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 struct SectionEntry {
     name: Vec<u8>,
-    /// PE Characteristics / ELF sh_flags.
-    flags: u64,
-    /// PE VirtualSize / ELF sh_size.
-    vsize: u64,
-    /// PE SizeOfRawData / ELF sh_size.
-    rsize: u64,
+        flags: u64,
+        vsize: u64,
+        rsize: u64,
 }
 
 impl ImportEntry {
@@ -707,9 +677,6 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
 }
 
 
-/// Streams ASCII string runs of at least `min_len` bytes to `emit` instead of
-/// materialising every candidate. A section full of printables would otherwise
-/// build a Vec of (nearly) the whole section length before filtering.
 fn for_each_ascii_string(data: &[u8], min_len: usize, mut emit: impl FnMut(&str)) {
     let mut start = 0usize;
     for i in 0..=data.len() {
@@ -726,8 +693,6 @@ fn for_each_ascii_string(data: &[u8], min_len: usize, mut emit: impl FnMut(&str)
     }
 }
 
-/// ASCII-case-insensitive substring test; avoids allocating a lowercased copy of
-/// every candidate string.
 fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))

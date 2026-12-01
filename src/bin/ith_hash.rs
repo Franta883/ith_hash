@@ -1,18 +1,5 @@
-//! ITH-XOF Cryptographic Hash Engine (Hardened 3D Sponge)
-//!
-//! # Scoped `unsafe` Boundary Documentation
 //! Crate-wide `#![deny(unsafe_code)]` has been replaced with function-scoped
 //! `#[allow(unsafe_code)]` blocks restricted strictly to two audited boundaries:
-//! 1. **Volatile Memory Zeroization (`core::ptr::write_volatile`)**:
-//!    Used in `volatile_zero_u64_grid`, `volatile_zero_u64_slice`, `volatile_zero_bytes`,
-//!    `volatile_zero_vec_capacity`, `absorb_rate_block`, and `extract_rate_block`
-//!    (followed by `compiler_fence(Ordering::SeqCst)`) to guarantee stack temporaries
-//!    and full heap capacities (`0..vec.capacity()`) are scrubbed before deallocation.
-//! 2. **Filesystem TOCTOU Pinning (`openat` / `fstatat` / `readlinkat` & `GetFileInformationByHandle`)**:
-//!    Used on Unix to anchor directory traversal and file access to opened directory file
-//!    descriptors with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` and `AT_SYMLINK_NOFOLLOW`,
-//!    and on Windows to verify `FILE_FLAG_OPEN_REPARSE_POINT` handles via `GetFileInformationByHandle`.
-
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::fmt;
@@ -325,7 +312,6 @@ fn volatile_zero_vec_capacity(vec: &mut Vec<u8>) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Stack-allocated buffer that guarantees volatile zeroization on drop (including early `?` returns).
 struct ZeroizingBuf<const N: usize>([u8; N]);
 
 impl<const N: usize> ZeroizingBuf<N> {
@@ -340,7 +326,6 @@ impl<const N: usize> Drop for ZeroizingBuf<N> {
     }
 }
 
-/// Heap-allocated byte vector that guarantees volatile zeroization across its full capacity on drop.
 pub struct ZeroizingVec(pub Vec<u8>);
 
 impl ZeroizingVec {
@@ -355,7 +340,6 @@ impl Drop for ZeroizingVec {
     }
 }
 
-/// Heap-allocated string that guarantees volatile zeroization across its full capacity on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ZeroizingString(String);
 
@@ -413,7 +397,6 @@ impl Drop for ZeroizingString {
     }
 }
 
-/// Branchless constant-time nibble-to-lowercase-hex conversion (Fix 3.1).
 #[inline]
 fn nibble_to_hex(n: u8) -> u8 {
     let n = n & 0x0f;
@@ -432,10 +415,6 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
-/// Escapes C0 (`0x00..=0x1F`) and C1 (`0x7F..=0x9F`) control characters as `\xNN`
-/// to prevent terminal ANSI escape sequence injection / line spoofing (Fix 2.2),
-/// plus Unicode bidi-override / format characters as `\u{NNNN}`, which would otherwise
-/// let an attacker-controlled path visually reorder surrounding output.
 pub fn sanitize_display(input: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
@@ -566,13 +545,11 @@ pub struct IthHasher {
 }
 
 impl IthHasher {
-    /// Creates a sponge pre-initialized with the mandatory 1-byte `OBJ_DOMAIN_FILE_DATA` (`0x00`) prefix.
-    pub fn new(profile: Profile) -> Self {
+        pub fn new(profile: Profile) -> Self {
         Self::new_with_domain(profile, OBJ_DOMAIN_FILE_DATA)
     }
 
-    /// Creates a sponge pre-initialized with a mandatory 1-byte object-type domain tag (Fix 1.2).
-    pub fn new_with_domain(profile: Profile, obj_domain: u8) -> Self {
+        pub fn new_with_domain(profile: Profile, obj_domain: u8) -> Self {
         let mut buffer = [0u8; STANDARD_BLOCK];
         buffer[0] = obj_domain;
         Self {
@@ -773,7 +750,6 @@ fn read_full<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> io::Result<usi
     Ok(total_read)
 }
 
-/// Opens a regular file without following symlinks and verifies its descriptor/handle metadata (Fix 2.4).
 fn open_regular_file_no_follow(path: &Path) -> io::Result<(File, fs::Metadata)> {
     #[cfg(unix)]
     {
@@ -856,7 +832,6 @@ fn open_regular_file_no_follow(path: &Path) -> io::Result<(File, fs::Metadata)> 
     }
 }
 
-/// Hashes an already-opened and verified file descriptor using a 64 KB zeroizing stack buffer.
 fn hash_open_file_xof(
     profile: Profile,
     file: &mut File,
@@ -892,8 +867,6 @@ fn hash_open_file_xof(
     Ok((hasher.squeeze_hex(target_char_len), bytes_hashed))
 }
 
-/// Hashes a file using a 64 KB zeroizing stack buffer fed in `profile.rate_bytes()` sponge chunks (Fix 3.3).
-/// Returns `(hex_digest, actual_bytes_hashed)`.
 pub fn get_internal_tools_xof<P: AsRef<Path>>(
     profile: Profile,
     file_path: P,
@@ -914,8 +887,6 @@ fn run_hash(
     get_internal_tools_xof(profile, file_path, char_len)
 }
 
-/// Encodes path components unambiguously without normalizing separators or losing non-UTF-8 bytes:
-/// `[component_count: u64 LE] ([component_len: u64 LE][raw_os_str_bytes])*`
 fn encode_path_components(path: &Path, out: &mut Vec<u8>) {
     let components: Vec<_> = path.components().collect();
     let mut len_buf = ZeroizingBuf::<8>::new();
