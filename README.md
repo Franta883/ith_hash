@@ -1,6 +1,6 @@
 # ith_hash
 
-> Current version: v4.5
+> Current version: v4.5.0
 
 A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus four additional engines that are reachable through flags on the same binary or as their own executables: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool, and a PE/ELF structural report.
 
