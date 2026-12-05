@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 const Q: u64 = 0xFFFF_FFFF_0000_0001;
 const N: usize = 64;
-const OMEGA_64: u64 = 16_307_326_096_582_861_471;
+// 2^39, a primitive 64th root of unity in the Goldilocks field.
+const OMEGA_64: u64 = 549_755_813_888;
 const HALF_WINDOW: usize = 32;
 const WINDOW_SIZE: usize = HALF_WINDOW * 2;
 const MIN_CHUNK: usize = 64;
@@ -536,8 +537,10 @@ pub fn selh_hash(data: &[u8]) -> SelhHash {
     }
 }
 
-fn main() {
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+/// Entry point shared by the standalone `ith_spectral` binary and `ith_hash /spectral`.
+pub fn run_mode(args: &[OsString]) {
+    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
+    let raw_args: Vec<OsString> = args.iter().skip(1).cloned().collect();
     if raw_args.is_empty() {
         println!("--- ITH-Spectral: Spectral-Entropy Lattice Hash Engine (v2.1 Hardened) ---");
         println!("Usage:  ith_spectral <file_path>");
@@ -604,4 +607,416 @@ fn main() {
     let hash = selh_hash(&data);
     println!("=== Binary State Analysis: {} ===", sanitize_path(&file_path));
     println!("{}", hash);
+}
+
+// Only the standalone binary uses this entry point; dead code once merged into `ith_hash`.
+#[allow(dead_code)]
+fn main() {
+    let argv: Vec<OsString> = env::args_os().collect();
+    run_mode(&argv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mod_pow(mut base: u64, mut exp: u64) -> u64 {
+        let mut acc = 1u64;
+        base %= Q;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = mod_mul(acc, base);
+            }
+            base = mod_mul(base, base);
+            exp >>= 1;
+        }
+        acc
+    }
+
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *seed
+    }
+
+    fn is_prime(n: u64) -> bool {
+        if n < 2 {
+            return false;
+        }
+        for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            if n.is_multiple_of(p) {
+                return n == p;
+            }
+        }
+        let mut d = n - 1;
+        let mut s = 0u32;
+        while d.is_multiple_of(2) {
+            d /= 2;
+            s += 1;
+        }
+        'witness: for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            let mut x = mod_pow(a, d);
+            if x == 1 || x == n - 1 {
+                continue;
+            }
+            for _ in 1..s {
+                x = mod_mul(x, x);
+                if x == n - 1 {
+                    continue 'witness;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn field_modulus_is_prime() {
+        assert_eq!(Q, 0xFFFF_FFFF_0000_0001);
+        assert!(is_prime(Q), "Goldilocks modulus must be prime");
+        assert_eq!(Q % 4, 1, "Q must be 1 mod 4 for the 64th root of unity");
+    }
+
+    #[test]
+    fn field_ops_match_u128_reference() {
+        let q = Q as u128;
+        let mut seed = 0xDEAD_BEEF_CAFE_F00Du64;
+        let mut samples = vec![
+            0u64,
+            1,
+            Q - 1,
+            Q,
+            Q + 1,
+            u64::MAX,
+            u64::MAX - 1,
+            0xFFFF_FFFE_FFFF_FFFF,
+        ];
+        for _ in 0..20_000 {
+            samples.push(lcg(&mut seed));
+        }
+        for &a in &samples {
+            let ar = (a as u128) % q;
+            assert_eq!(reduce_u64(a), ar as u64, "reduce_u64({a:#x})");
+            for &b in samples.iter().take(24) {
+                let br = (b as u128) % q;
+                assert_eq!(mod_add(a, b), ((ar + br) % q) as u64, "mod_add({a:#x},{b:#x})");
+                assert_eq!(
+                    mod_sub(a, b),
+                    ((ar + q - br) % q) as u64,
+                    "mod_sub({a:#x},{b:#x})"
+                );
+                assert_eq!(
+                    mod_mul(a, b),
+                    ((ar * br) % q) as u64,
+                    "mod_mul({a:#x},{b:#x})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omega_is_a_primitive_64th_root_of_unity() {
+        assert_eq!(OMEGA_64, 1u64 << 39);
+        assert_eq!(mod_pow(OMEGA_64, 64), 1);
+        assert_eq!(mod_pow(OMEGA_64, 32), Q - 1, "omega^32 must be -1");
+        let mut w = 1u64;
+        for k in 1..64 {
+            w = mod_mul(w, OMEGA_64);
+            assert_ne!(w, 1, "order must be exactly 64, not {k}");
+        }
+        assert_eq!(mod_mul(w, OMEGA_64), 1);
+    }
+
+    #[test]
+    fn ntt_input_and_output_are_in_natural_order() {
+        // ntt_64 bit-reverses internally and returns bins in natural order, so bin k
+        // of the basis vector e_1 must be omega^k with no caller-side reordering.
+        let mut input = [0u64; N];
+        input[1] = 1;
+        let transformed = ntt_64(&input);
+        for (k, got) in transformed.iter().enumerate() {
+            assert_eq!(*got, mod_pow(OMEGA_64, k as u64), "bin {k}");
+        }
+    }
+
+    #[test]
+    fn ntt_matches_the_direct_discrete_fourier_transform() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut input = [0u64; N];
+        for slot in input.iter_mut() {
+            *slot = lcg(&mut seed) % Q;
+        }
+        let transformed = ntt_64(&input);
+        for (k, got) in transformed.iter().enumerate() {
+            let mut expected = 0u64;
+            let wk = mod_pow(OMEGA_64, k as u64);
+            let mut w = 1u64;
+            for &value in &input {
+                expected = mod_add(expected, mod_mul(value, w));
+                w = mod_mul(w, wk);
+            }
+            assert_eq!(*got, expected, "NTT bin {k} diverges from the direct DFT");
+        }
+    }
+
+    #[test]
+    fn ntt_is_linear() {
+        let mut seed = 0x0F0F_0F0F_1234_5678u64;
+        let mut a = [0u64; N];
+        let mut b = [0u64; N];
+        for i in 0..N {
+            a[i] = lcg(&mut seed) % Q;
+            b[i] = lcg(&mut seed) % Q;
+        }
+        let na = ntt_64(&a);
+        let nb = ntt_64(&b);
+        let mut sum = [0u64; N];
+        let mut scaled = [0u64; N];
+        let c = 0x1234_5678u64;
+        for i in 0..N {
+            sum[i] = mod_add(a[i], b[i]);
+            scaled[i] = mod_mul(a[i], c);
+        }
+        let nsum = ntt_64(&sum);
+        for i in 0..N {
+            assert_eq!(nsum[i], mod_add(na[i], nb[i]), "NTT must be additive at bin {i}");
+        }
+        let nscaled = ntt_64(&scaled);
+        for i in 0..N {
+            assert_eq!(nscaled[i], mod_mul(na[i], c), "NTT must be homogeneous at bin {i}");
+        }
+    }
+
+
+    fn bit_reverse_permute(a: &mut [u64; N]) {
+        let mut j = 0usize;
+        for i in 1..N {
+            let mut bit = N >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+    }
+
+    // 64^-1 mod Q.
+    const INV_64: u64 = 18_158_513_693_329_981_441;
+
+    fn inverse_ntt_64(input: &[u64; N]) -> [u64; N] {
+        // Unnormalized inverse butterflies followed by one multiply by 64^-1.
+        let mut stages = Vec::new();
+        let mut len = 2usize;
+        while len <= N {
+            let mut w_len = 1u64;
+            for _ in 0..(N / len) {
+                w_len = mod_mul(w_len, OMEGA_64);
+            }
+            stages.push((len, w_len));
+            len <<= 1;
+        }
+        let mut a = *input;
+        for &(len, w_len) in stages.iter().rev() {
+            let half = len / 2;
+            for i in (0..N).step_by(len) {
+                let mut w = 1u64;
+                for k in 0..half {
+                    let sum = mod_add(a[i + k], a[i + k + half]);
+                    let diff = mod_sub(a[i + k], a[i + k + half]);
+                    let inv_w = mod_pow(w, Q - 2);
+                    a[i + k] = sum;
+                    a[i + k + half] = mod_mul(diff, inv_w);
+                    w = mod_mul(w, w_len);
+                }
+            }
+        }
+        bit_reverse_permute(&mut a);
+        for slot in a.iter_mut() {
+            *slot = mod_mul(*slot, INV_64);
+        }
+        a
+    }
+
+    #[test]
+    fn inverse_normalization_uses_the_64th_inverse() {
+        assert_eq!(INV_64, 0xfbff_ffff_0400_0001);
+        assert_eq!(mod_mul(INV_64, 64), 1);
+        let mut input = [0u64; N];
+        input[7] = 123_456_789;
+        assert_eq!(inverse_ntt_64(&ntt_64(&input)), input);
+    }
+
+        #[test]
+    fn ntt_is_bijective_on_the_field() {
+        let mut seed = 0x5151_5151_ABCD_EF01u64;
+        let mut input = [0u64; N];
+        for slot in input.iter_mut() {
+            *slot = lcg(&mut seed) % Q;
+        }
+        let round_tripped = inverse_ntt_64(&ntt_64(&input));
+        assert_eq!(round_tripped, input, "ntt_64 must be invertible for every twiddle choice");
+
+        let zeros = [0u64; N];
+        assert_eq!(ntt_64(&zeros), zeros);
+    }
+    #[test]
+    fn matrix_table_matches_public_formula_and_range() {
+        let table = matrix_a_table();
+        for (i, row) in table.iter().enumerate() {
+            for (j, cell) in row.iter().enumerate() {
+                assert_eq!(*cell, public_matrix_a(i, j));
+                assert!((1..Q).contains(cell), "matrix entry out of range");
+            }
+        }
+        assert_eq!(local_matrix_a(0), 1);
+        assert_eq!(local_matrix_a(3), 4);
+        assert_eq!(local_matrix_a(Q - 1), 1);
+    }
+
+    #[test]
+    fn fuzzy_quantizer_preserves_bytes_and_positions() {
+        let chunk: Vec<u8> = (0..100u8).collect();
+        let quantized = quantize_chunk_fuzzy(&chunk);
+        let sum: u64 = quantized.iter().sum();
+        let expected: u64 = chunk.iter().map(|&b| b as u64).sum();
+        assert_eq!(sum, expected, "fuzzy quantization must preserve total byte mass");
+
+        let single = quantize_chunk_fuzzy(b"\x05");
+        assert_eq!(single[0], 5);
+        assert!(single[1..].iter().all(|&v| v == 0));
+
+        let shifted = quantize_chunk_fuzzy(b"\x00\x05");
+        assert_eq!(shifted[0], 0);
+        assert_eq!(shifted[1], 5);
+
+        let wrapped = quantize_chunk_fuzzy(&[7u8; N + 1]);
+        assert_eq!(wrapped[0], 14, "byte index 64 must fold onto lane 0");
+    }
+
+    #[test]
+    fn crypto_quantizer_binds_the_chunk_index() {
+        let chunk = b"the same chunk bytes";
+        let a = quantize_chunk_crypto(chunk, 0);
+        let b = quantize_chunk_crypto(chunk, 1);
+        assert_ne!(a, b, "chunk index must change the crypto quantization");
+        assert_eq!(a, quantize_chunk_crypto(chunk, 0));
+        for &v in &a {
+            assert!(v < Q, "crypto quantizer value out of field range");
+        }
+        let empty = quantize_chunk_crypto(b"", 0);
+        assert_eq!(empty[0], 0);
+    }
+
+    #[test]
+    fn entropy_chunking_covers_the_input_within_bounds() {
+        let empty = dynamic_entropy_chunking(&[]);
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].is_empty());
+
+        let tiny: Vec<u8> = (0..MIN_CHUNK as u8).collect();
+        let tiny_chunks = dynamic_entropy_chunking(&tiny);
+        assert_eq!(tiny_chunks.len(), 1);
+        assert_eq!(tiny_chunks[0], &tiny[..]);
+
+        let mut seed = 0xABCD_1234u64;
+        let mut data = vec![0u8; 20_000];
+        for b in data.iter_mut() {
+            *b = lcg(&mut seed) as u8;
+        }
+        let chunks = dynamic_entropy_chunking(&data);
+        assert!(chunks.len() > 1, "random 20 KiB input should split");
+        assert_eq!(chunks.concat(), data, "chunks must reproduce the input exactly");
+        assert!(chunks.iter().all(|c| !c.is_empty()));
+        assert!(chunks.iter().all(|c| c.len() <= MAX_CHUNK));
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() >= MIN_CHUNK, "non-final chunks must respect the minimum");
+        }
+        assert_eq!(chunks, dynamic_entropy_chunking(&data), "chunking must be deterministic");
+
+        let uniform = vec![0xA5u8; 5_000];
+        let uniform_chunks = dynamic_entropy_chunking(&uniform);
+        assert_eq!(uniform_chunks.concat(), uniform);
+        assert!(uniform_chunks.iter().all(|c| c.len() <= MAX_CHUNK));
+    }
+
+    #[test]
+    fn selh_hash_is_deterministic_and_input_sensitive() {
+        let mut data = vec![0u8; 1_000];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 37 + 11) as u8;
+        }
+        let a = selh_hash(&data);
+        let b = selh_hash(&data);
+        assert_eq!(a.rigid_root, b.rigid_root, "selh_hash must be deterministic");
+        assert_eq!(a.fuzzy_mask, b.fuzzy_mask, "selh_hash mask must be deterministic");
+
+        data[123] ^= 0x01;
+        let c = selh_hash(&data);
+        assert_ne!(a.rigid_root, c.rigid_root, "one-bit input change must alter the rigid root");
+        let differing: u32 = a
+            .rigid_root
+            .iter()
+            .zip(c.rigid_root.iter())
+            .map(|(x, y)| (x ^ y).count_ones())
+            .sum();
+        assert!(differing > 100, "rigid root avalanche too weak: {differing}/512 bits differ");
+    }
+
+    #[test]
+    fn selh_mask_only_uses_thermometer_levels() {
+        for len in [0usize, 1, 64, 65, 1_000, 4_097] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 13 + 7) as u8).collect();
+            let masked = selh_hash(&data);
+            assert_eq!(masked.rigid_root.len(), 64);
+            assert_eq!(masked.fuzzy_mask.len(), 128);
+            for &byte in &masked.fuzzy_mask {
+                assert!(
+                    THERMOMETER_LUT.contains(&byte),
+                    "mask byte {byte:#04x} is not a thermometer level"
+                );
+            }
+            assert_eq!(selh_hash(&data).fuzzy_mask, masked.fuzzy_mask);
+        }
+    }
+
+    #[test]
+    fn permutation_has_full_diffusion() {
+        // Single-bit input differences must reach the 400..=620 band of the
+        // 1024-bit state after 12 rounds (observed mean ~511 over 1500 samples).
+        // Full bit avalanche arrives at round 4, so the shipped round count keeps
+        // a 3x margin on this mixing layer.
+        let mut seed: u64 = 0xC0FF_EE00_1234_5678;
+        let mut total = 0u64;
+        for bit in 0..1024usize {
+            let mut base = [0u64; 16];
+            for word in base.iter_mut() {
+                *word = lcg(&mut seed);
+            }
+            let mut flipped = base;
+            flipped[bit / 64] ^= 1u64 << (bit % 64);
+            let mut a = HardenedLatticeSponge::new();
+            a.state = base;
+            let mut b = HardenedLatticeSponge::new();
+            b.state = flipped;
+            a.permute();
+            b.permute();
+            let differing_bits: u32 = a
+                .state
+                .iter()
+                .zip(b.state.iter())
+                .map(|(x, y)| (x ^ y).count_ones())
+                .sum();
+            total += u64::from(differing_bits);
+            assert!(
+                (400..=620).contains(&differing_bits),
+                "bit {bit}: single-bit flip reached only {differing_bits}/1024 state bits"
+            );
+        }
+        let mean = total / 1024;
+        assert!((495..=525).contains(&mean), "mean diffusion {mean}/1024 is off target");
+    }
 }

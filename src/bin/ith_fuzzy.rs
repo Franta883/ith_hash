@@ -349,8 +349,10 @@ pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
     sig_score
 }
 
-fn main() {
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+/// Entry point shared by the standalone `ith_fuzzy` binary and `ith_hash /fuzzy`.
+pub fn run_mode(args: &[OsString]) {
+    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
+    let raw_args: Vec<OsString> = args.iter().skip(1).cloned().collect();
     if raw_args.is_empty() {
         println!("--- ITH-Fuzzy: CTPS Fuzzy Hashing Tool ---");
         println!("Generation:  ith_fuzzy <file_path>");
@@ -415,5 +417,202 @@ fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+// Only the standalone binary uses this entry point; dead code once merged into `ith_hash`.
+#[allow(dead_code)]
+fn main() {
+    let argv: Vec<OsString> = env::args_os().collect();
+    run_mode(&argv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gear_matrix_is_complete_and_collision_free() {
+        assert_eq!(GEAR_MATRIX.len(), 256);
+        let generated = generate_gear_matrix();
+        assert_eq!(generated, GEAR_MATRIX, "const table must match the generator");
+        assert!(generated.iter().any(|&v| v != 0), "all-zero gear table would weaken the rolling hash");
+        let mut seen = std::collections::HashSet::new();
+        for value in generated {
+            assert!(seen.insert(value), "duplicate gear-table entry {value:#018x}");
+        }
+    }
+
+    #[test]
+    fn base64_alphabet_is_a_bijection() {
+        assert_eq!(BASE64_CHARS.len(), 64);
+        let mut seen = std::collections::HashSet::new();
+        for ch in BASE64_CHARS {
+            assert!(seen.insert(ch), "duplicate base64 character {ch:?}");
+        }
+    }
+
+    #[test]
+    fn chunk_state_reset_restores_the_initial_state() {
+        let mut state = ChunkState::new();
+        for &byte in b"abc" {
+            state.update(byte);
+        }
+        state.reset();
+        assert_eq!(state.len, 0);
+        assert_eq!(state.finalize_entropy_char(), '0');
+        assert_eq!(state.finalize_base64_char(), ChunkState::new().finalize_base64_char());
+    }
+
+    #[test]
+    fn chunk_state_is_order_sensitive_but_deterministic() {
+        let mut a = ChunkState::new();
+        for &byte in b"abcdef" {
+            a.update(byte);
+        }
+        let mut b = ChunkState::new();
+        for &byte in b"abc" {
+            b.update(byte);
+        }
+        for &byte in b"def" {
+            b.update(byte);
+        }
+        let mut c = ChunkState::new();
+        for &byte in b"abdcef" {
+            c.update(byte);
+        }
+        assert_eq!(a.finalize_base64_char(), b.finalize_base64_char(), "streaming updates must match");
+        assert_ne!(a.finalize_base64_char(), c.finalize_base64_char());
+        assert!(BASE64_CHARS.contains(&(a.finalize_base64_char() as u8)));
+    }
+
+    #[test]
+    fn entropy_char_is_bounded_and_monotone_in_alphabet_size() {
+        let mut unary = ChunkState::new();
+        for _ in 0..1024 {
+            unary.update(0xA5);
+        }
+        assert_eq!(unary.finalize_entropy_char(), '0');
+
+        let mut binary = ChunkState::new();
+        for i in 0..1024 {
+            binary.update(if i % 2 == 0 { 0x00 } else { 0xFF });
+        }
+        assert_eq!(binary.finalize_entropy_char(), '2');
+
+        let mut full = ChunkState::new();
+        for b in 0..=255u8 {
+            for _ in 0..4 {
+                full.update(b);
+            }
+        }
+        assert_eq!(full.finalize_entropy_char(), 'f');
+    }
+
+    #[test]
+    fn levenshtein_matches_known_distances() {
+        assert_eq!(levenshtein_distance("", ""), 0);
+        assert_eq!(levenshtein_distance("", "abc"), 3);
+        assert_eq!(levenshtein_distance("abc", ""), 3);
+        assert_eq!(levenshtein_distance("abc", "abc"), 0);
+        assert_eq!(levenshtein_distance("kitten", "sitting"), 3);
+        assert_eq!(levenshtein_distance("flaw", "lawn"), 2);
+        assert_eq!(levenshtein_distance("gumbo", "gambol"), 2);
+        assert_eq!(levenshtein_distance("a", "b"), 1);
+        assert_eq!(levenshtein_distance("\u{4e2d}\u{6587}", "\u{4e2d}\u{6587}"), 0);
+        assert_eq!(levenshtein_distance("\u{4e2d}", "\u{6587}"), 1, "distance counts characters, not bytes");
+    }
+
+    #[test]
+    fn levenshtein_is_symmetric_and_bounded() {
+        let samples = [
+            ("", ""),
+            ("abc", "abcd"),
+            ("kitten", "sitting"),
+            ("AAAA", "BBBB"),
+            ("aA0f", "aA0F"),
+        ];
+        for (x, y) in samples {
+            let d = levenshtein_distance(x, y);
+            assert_eq!(d, levenshtein_distance(y, x), "distance must be symmetric for {x:?}/{y:?}");
+            assert!(d <= x.chars().count().max(y.chars().count()));
+        }
+    }
+
+    #[test]
+    fn levenshtein_ignores_input_beyond_the_signature_cap() {
+        let a = "A".repeat(MAX_SIGNATURE_LEN);
+        let b = format!("{}{}", "A".repeat(MAX_SIGNATURE_LEN), "B".repeat(100));
+        assert_eq!(levenshtein_distance(&a, &b), 0);
+        assert_eq!(normalized_similarity(&a, &b), 100.0);
+    }
+
+    #[test]
+    fn normalized_similarity_identities() {
+        assert_eq!(normalized_similarity("", ""), 100.0);
+        assert_eq!(normalized_similarity("abc", "abc"), 100.0);
+        assert_eq!(normalized_similarity("", "abc"), 0.0);
+        let s = normalized_similarity("kitten", "sitting");
+        assert!((s - (1.0 - 3.0 / 7.0) * 100.0).abs() < 1e-9, "unexpected score {s}");
+        assert_eq!(normalized_similarity("abc", "xyz"), 0.0);
+        assert!((normalized_similarity("abcd", "abce") - 75.0).abs() < 1e-9);
+        assert!((normalized_similarity("abce", "abcd") - 75.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compare_identical_hashes_scores_full_marks() {
+        let h = "4096:QUJDREVGR0g:QUJDREVGR0g:0123456789:0123456789";
+        assert_eq!(compare_ctps_hashes(h, h), 100.0);
+    }
+
+    #[test]
+    fn compare_weights_signature_and_entropy() {
+        let pairs = [
+            ("000000", "000fff"),
+            ("0f0f0f", "fffff"),
+            ("0123456789", "0123456789"),
+            ("AAAA", "BBBB"),
+        ];
+        for (e1, e2) in pairs {
+            let a = format!("4096:ABCDEF:ABCDEF:{e1}:{e2}");
+            let b = format!("4096:ABCDEF:ABCDEF:{e2}:{e1}");
+            let expected = (normalized_similarity("ABCDEF", "ABCDEF") * 0.8)
+                + (normalized_similarity(e1, e2) * 0.2);
+            let score = compare_ctps_hashes(&a, &b);
+            assert!((score - expected).abs() < 1e-9, "composite score must be 0.8*sig + 0.2*ent ({e1}/{e2})");
+            assert!((80.0..=100.0).contains(&score), "identical signatures bound the score to [80, 100]");
+        }
+    }
+
+    #[test]
+    fn compare_scales_across_adjacent_resolutions() {
+        let fine = "8192:CCCCDDDD:EEEE:0123:0123";
+        let coarse = "4096:AAAABBBB:CCCCDDDD:FFFF:0123";
+        assert_eq!(
+            compare_ctps_hashes(fine, coarse),
+            100.0,
+            "b=8192 sig_b must line up with b=4096 sig_2b and matching entropy tails"
+        );
+        assert_eq!(compare_ctps_hashes(coarse, fine), 100.0, "comparison must be symmetric across resolutions");
+    }
+
+    #[test]
+    fn compare_rejects_malformed_and_out_of_range_inputs() {
+        assert_eq!(compare_ctps_hashes("", ""), 0.0);
+        assert_eq!(compare_ctps_hashes("4096:a:b", "4096:a:b:c"), 0.0);
+        assert_eq!(compare_ctps_hashes("4096:a:b:c", "4096:a:b"), 0.0);
+        assert_eq!(compare_ctps_hashes("3:a:b:c", "3:a:b:c"), 0.0, "b must be at least 4");
+        assert_eq!(compare_ctps_hashes("6:a:b:c", "6:a:b:c"), 0.0, "b must be a power of two");
+        assert_eq!(compare_ctps_hashes("x:a:b:c", "4:a:b:c"), 0.0);
+        assert_eq!(compare_ctps_hashes("4:a:b:c", "16:a:b:c"), 0.0, "only adjacent resolutions combine");
+        let huge = format!("4:{}:b:c", "a".repeat(5000));
+        assert_eq!(compare_ctps_hashes(&huge, &huge), 0.0, "oversized input must be rejected");
+    }
+
+    #[test]
+    fn compare_falls_back_to_signature_score_without_entropy() {
+        let a = "4096:ABCD:ABCD:";
+        let b = "4096:ABCE:ABCE:";
+        assert!((compare_ctps_hashes(a, b) - 75.0).abs() < 1e-9);
     }
 }

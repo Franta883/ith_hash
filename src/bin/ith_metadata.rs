@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::convert::TryFrom;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::process;
 use std::io::{self, Read};
@@ -824,13 +825,14 @@ fn structural_hash(f: &Findings, lang: &str) -> [u8; 32] {
 }
 
 
-fn main() {
-    let mut raw_args = env::args_os();
-    let program = raw_args
-        .next()
+/// Entry point shared by the standalone `ith_metadata` binary and `ith_hash /metadata`.
+pub fn run_mode(args: &[OsString]) {
+    // `env::args()` panics on non-UTF-8 arguments; binary paths must tolerate them.
+    let program = args
+        .first()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some(raw_path) = raw_args.next() else {
+    let Some(raw_path) = args.get(1) else {
         eprintln!("usage: {} <binary>", sanitize_display(&program));
         process::exit(1);
     };
@@ -898,4 +900,281 @@ fn main() {
 
     println!("=== Structural SHA-256 ===");
     println!("{hex}");
+}
+
+// Only the standalone binary uses this entry point; dead code once merged into `ith_hash`.
+#[allow(dead_code)]
+fn main() {
+    let argv: Vec<OsString> = env::args_os().collect();
+    run_mode(&argv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn sha(data: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        to_hex(&hasher.finalize())
+    }
+
+    fn findings() -> Findings {
+        Findings {
+            format: "PE",
+            arch: "x86_64".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn sha256_handles_every_padding_boundary() {
+        let cases = [
+            (55usize, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+            (56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+            (63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+            (64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+            (65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"),
+            (1_000, "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"),
+        ];
+        for (len, expected) in cases {
+            let data = vec![b'a'; len];
+            assert_eq!(sha(&data), expected, "SHA-256 mismatch at {len} bytes");
+        }
+    }
+
+    #[test]
+    fn sha256_streaming_matches_one_shot() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8).collect();
+        let expected = sha(&data);
+        for split in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 299, 300] {
+            let mut hasher = Sha256::new();
+            hasher.update(&data[..split]);
+            hasher.update(b"");
+            hasher.update(&data[split..]);
+            assert_eq!(to_hex(&hasher.finalize()), expected, "streaming split at {split}");
+        }
+    }
+
+    #[test]
+    fn sha256_is_length_prefixed_and_field_separated() {
+        let mut a = Sha256::new();
+        a.update_len_prefixed(b"a");
+        let prefix_a = to_hex(&a.finalize());
+
+        let mut b = Sha256::new();
+        b.update_len_prefixed(b"");
+        b.update_len_prefixed(b"a");
+        assert_ne!(prefix_a, to_hex(&b.finalize()));
+
+        let mut c = Sha256::new();
+        c.update_u64(1);
+        assert_ne!(prefix_a, to_hex(&c.finalize()));
+    }
+
+    #[test]
+    fn sha256_scales_to_a_megabyte() {
+        let data = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha(&data),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn readers_are_endian_and_bounds_correct() {
+        let data: Vec<u8> = (0..16u8).collect();
+        assert_eq!(ru16(&data, 0), Some(0x0100));
+        assert_eq!(ru32(&data, 0), Some(0x0302_0100));
+        assert_eq!(ru64(&data, 0), Some(0x0706_0504_0302_0100));
+        assert_eq!(ru16b(&data, 0), Some(0x0001));
+        assert_eq!(ru32b(&data, 0), Some(0x0001_0203));
+        assert_eq!(ru64b(&data, 0), Some(0x0001_0203_0405_0607));
+        assert_eq!(ru16(&data, 15), None);
+        assert_eq!(ru32(&data, 13), None);
+        assert_eq!(ru64(&data, 9), None);
+        assert_eq!(ru32(&data, usize::MAX), None);
+        assert_eq!(ru64b(&data, usize::MAX), None);
+        assert_eq!(slice(&data, 8, 8), Some(&data[8..]));
+        assert_eq!(slice(&data, 8, 9), None);
+        assert_eq!(slice(&data, u64::MAX, 1), None);
+        assert_eq!(slice(&data, 0, u64::MAX), None);
+    }
+
+    #[test]
+    fn cstring_reader_stops_at_nul_and_rejects_truncation() {
+        let mut budget = ScanBudget::new();
+        assert_eq!(read_cbytes_budgeted(b"abc\0def", 0, &mut budget).as_deref(), Some(&b"abc"[..]));
+        assert_eq!(read_cbytes_budgeted(b"abc\0def\0", 4, &mut budget).as_deref(), Some(&b"def"[..]));
+        assert_eq!(read_cbytes_budgeted(b"abc", 0, &mut budget), None);
+        assert_eq!(read_cbytes_budgeted(b"abc\0", 4, &mut budget), None);
+        assert_eq!(read_cbytes_budgeted(b"\0", 0, &mut budget).as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn ascii_string_scanner_respects_minimum_and_boundaries() {
+        let mut seen = Vec::new();
+        for_each_ascii_string(b"rust\0\0go1.20\0\xff\xfehi", 3, |s| seen.push(s.to_string()));
+        assert_eq!(seen, ["rust".to_string(), "go1.20".to_string()]);
+
+        let mut all = Vec::new();
+        for_each_ascii_string(b"a b\ncd", 1, |s| all.push(s.to_string()));
+        assert_eq!(all, ["a b".to_string(), "cd".to_string()]);
+
+        let mut none = Vec::new();
+        for_each_ascii_string(b"", 1, |s| none.push(s.to_string()));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn language_detection_uses_structural_markers() {
+        assert_eq!(detect_language(&findings()), "Unknown");
+
+        let mut rust = findings();
+        rust.sections.insert(SectionEntry {
+            name: b".rustc".to_vec(),
+            flags: 0,
+            vsize: 0,
+            rsize: 0,
+        });
+        assert_eq!(detect_language(&rust), "Rust");
+
+        let mut go = findings();
+        go.exports.insert(b"runtime.main".to_vec());
+        assert_eq!(detect_language(&go), "Go");
+
+        let mut cpp = findings();
+        cpp.exports.insert(b"_Z3foov".to_vec());
+        assert_eq!(detect_language(&cpp), "C++");
+
+        let mut commented = findings();
+        commented.comments.insert(b"rustc version 1.99.1".to_vec());
+        assert_eq!(detect_language(&commented), "Rust");
+    }
+
+    #[test]
+    fn structural_hash_binds_every_structural_field() {
+        let base = findings();
+        let baseline = structural_hash(&base, "Unknown");
+        assert_eq!(structural_hash(&findings(), "Unknown"), baseline);
+
+        let mut arch = findings();
+        arch.arch = "x86".to_string();
+        assert_ne!(structural_hash(&arch, "Unknown"), baseline);
+
+        let mut lang = findings();
+        assert_ne!(structural_hash(&lang, "Rust"), baseline);
+
+        let mut sec = findings();
+        sec.sections.insert(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
+        let with_section = structural_hash(&sec, "Unknown");
+        assert_ne!(with_section, baseline);
+        let mut sec2 = findings();
+        sec2.sections.insert(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
+        assert_eq!(structural_hash(&sec2, "Unknown"), with_section);
+
+        let mut flag = findings();
+        flag.sections.insert(SectionEntry { name: b".text".to_vec(), flags: 0, vsize: 100, rsize: 96 });
+        assert_ne!(structural_hash(&flag, "Unknown"), with_section);
+
+        let mut imp = findings();
+        imp.imports.insert(ImportEntry::PeNamed { dll_lower: b"kernel32.dll".to_vec(), func: b"CreateFileW".to_vec() });
+        assert_ne!(structural_hash(&imp, "Unknown"), baseline);
+
+        let mut exp = findings();
+        exp.exports.insert(b"main".to_vec());
+        assert_ne!(structural_hash(&exp, "Unknown"), baseline);
+
+        let mut unrelated = findings();
+        unrelated.comments.insert(b"noise".to_vec());
+        unrelated.rdata_strings.insert("noise".to_string());
+        assert_eq!(structural_hash(&unrelated, "Unknown"), baseline, "comments and rdata strings are not part of the structural hash");
+
+        lang.arch = "x86_64".to_string();
+        assert_eq!(structural_hash(&lang, "Rust"), structural_hash(&findings(), "Rust"));
+    }
+
+    fn elf32_fixture() -> Vec<u8> {
+        let mut data = vec![0u8; 160];
+        data[..4].copy_from_slice(b"\x7fELF");
+        data[4] = 1;
+        data[5] = 1;
+        data[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
+        data[32..36].copy_from_slice(&64u32.to_le_bytes());
+        data[46..48].copy_from_slice(&40u16.to_le_bytes());
+        data[48..50].copy_from_slice(&2u16.to_le_bytes());
+        data[50..52].copy_from_slice(&1u16.to_le_bytes());
+        let s1 = 64 + 40;
+        data[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        data[s1 + 4..s1 + 8].copy_from_slice(&3u32.to_le_bytes());
+        data[s1 + 16..s1 + 20].copy_from_slice(&152u32.to_le_bytes());
+        data[s1 + 20..s1 + 24].copy_from_slice(&8u32.to_le_bytes());
+        data[152..160].copy_from_slice(b"\0.shstr\0");
+        data
+    }
+
+    #[test]
+    fn elf_parser_handles_a_minimal_valid_object() {
+        let f = parse_elf(&elf32_fixture()).expect("minimal ELF fixture must parse");
+        assert_eq!(f.format, "ELF");
+        assert_eq!(f.arch, "x86_64");
+        assert!(f.sections.iter().any(|s| s.name == b".shstr"));
+        assert!(parse_elf(b"\x7fELF").is_none());
+        assert!(parse_elf(&[0u8; 200]).is_none());
+    }
+
+    #[test]
+    fn parsers_never_panic_on_hostile_prefixes() {
+        let mut seed = 0x1234_5678u64;
+        for _ in 0..300 {
+            let len = 64 + (seed as usize % 512);
+            let mut data = vec![0u8; len];
+            for b in data.iter_mut() {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            let mut pe = data.clone();
+            pe[..2].copy_from_slice(b"MZ");
+            let mut elf = data.clone();
+            elf[..4].copy_from_slice(b"\x7fELF");
+            let _ = parse_pe(&pe);
+            let _ = parse_elf(&elf);
+        }
+    }
+
+    #[test]
+    fn pe_parser_reads_the_running_test_binary() {
+        let path = std::env::current_exe().expect("test executable path");
+        let data = read_regular_file(&path).expect("read the test executable");
+        let f = parse_pe(&data).expect("the test executable must parse as PE");
+        assert_eq!(f.format, "PE");
+        assert_eq!(f.arch, "x86_64");
+        assert!(!f.sections.is_empty(), "a real PE must report sections");
+        assert!(parse_elf(&data).is_none());
+        for cut in [64usize, 128, 256, 1024] {
+            if cut < data.len() {
+                let _ = parse_pe(&data[..cut]);
+            }
+        }
+    }
 }

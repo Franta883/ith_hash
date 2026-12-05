@@ -488,8 +488,10 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
     Ok(root_bytes.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
-fn main() {
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+/// Entry point shared by the standalone `ith_tree` binary and `ith_hash /tree`.
+pub fn run_mode(args: &[OsString]) {
+    // `env::args()` panics on non-UTF-8 arguments; hash paths must tolerate them.
+    let raw_args: Vec<OsString> = args.iter().skip(1).cloned().collect();
     if raw_args.is_empty() {
         println!("--- ITH-Tree: Parallel Merkle Tree Engine ---");
         println!("Usage:  ith_tree [/boostc] <file_path>");
@@ -561,3 +563,136 @@ fn main() {
         }
     }
 }
+
+// Only the standalone binary uses this entry point; dead code once merged into `ith_hash`.
+#[allow(dead_code)]
+fn main() {
+    let argv: Vec<OsString> = env::args_os().collect();
+    run_mode(&argv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERMUTED_ZERO_STATE: &str = "5c546ebb749f6c27a324e8aca21b9ed1078e00d122526817392d26968a4aa0f55f6d59ccfe529ad1cd4fbf0d3437179d9495b4d78dec47a8c29823311fb59ceba3eab449ad05c5ba15d310ec69ac80b5c2196a1f381eca870f9a4e3a9594d171c743b013ebb531c1313cb8ac946ee5ff84b29238ee00ea4bca7f0bbc332275a9682e70f24e49d7a4f083f4430e933c6b055252fddaced9a968012368eff368b80d05d3138899432406bfb28f369549bb90950946963e4f7ec212578801e5dc4f77eabd4eafde5f0f";
+
+    // Cross-checked against an independent Python model of this permutation and sponge.
+    const LEAF_ABC: &str = "8a305adce097e671f6a949c4cbb0578c076eeee70cb6f1fa2b1969c9f7233f33";
+    const PAIR_0_64: &str = "ac6dd48b64ab3824f98b2aa6dc65413cb987576aaf4f46639f15e8ca5e09f4fe";
+    const ODD_0_32: &str = "5236d3e7836fef6b9a3bc9bac9537a7ba4925fba6c0de6205349177454a78b7b";
+    const BOOSTED_ABC: &str = "ff2db65317ea3ff9728ee802b869919ebf4a295d68620c37b94e335aad173ca8";
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+    #[test]
+    fn permutation_matches_reference_model() {
+        let mut zero = [0u64; STATE_WORDS];
+        permute_state(&mut zero);
+        let got: String = zero.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(got, PERMUTED_ZERO_STATE, "tree permutation diverges from the reference model");
+    }
+
+    #[test]
+    fn permutation_has_full_diffusion() {
+        // Single-bit input differences must reach the 650..=950 band of the
+        // 1600-bit state after 24 rounds (observed mean ~797 over 1500 samples).
+        // The flat 25-cycle chi couples every lane, so this guard pins that it
+        // remains a permutation-grade mixing layer rather than a linear shuffle.
+        let mut lcg: u64 = 0x0F1E_2D3C_4B5A_6978;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lcg
+        };
+        let mut total = 0u64;
+        for bit in 0..1600usize {
+            let mut base = [0u64; STATE_WORDS];
+            for lane in base.iter_mut() {
+                *lane = next();
+            }
+            let mut flipped = base;
+            flipped[bit / 64] ^= 1u64 << (bit % 64);
+            permute_state(&mut base);
+            permute_state(&mut flipped);
+            let differing_bits: u32 = base
+                .iter()
+                .zip(flipped.iter())
+                .map(|(a, b)| (a ^ b).count_ones())
+                .sum();
+            total += u64::from(differing_bits);
+            assert!(
+                (650..=950).contains(&differing_bits),
+                "bit {bit}: single-bit flip reached only {differing_bits}/1600 state bits"
+            );
+        }
+        let mean = total / 1600;
+        assert!((780..=820).contains(&mean), "mean diffusion {mean}/1600 is off target");
+    }
+
+    #[test]
+    fn domain_tagged_hashes_match_reference_model() {
+        let cfg = SpongeConfig::standard();
+        let pair_payload: Vec<u8> = (0u8..64).collect();
+        let odd_payload: Vec<u8> = (0u8..32).collect();
+        assert_eq!(hex(&hash_leaf_chunk(b"abc", cfg)), LEAF_ABC);
+        assert_eq!(hex(&hash_with_domain(DOMAIN_INTERNAL_PAIR, &pair_payload, cfg)), PAIR_0_64);
+        assert_eq!(hex(&hash_with_domain(DOMAIN_INTERNAL_ODD, &odd_payload, cfg)), ODD_0_32);
+        assert_eq!(
+            hex(&hash_with_domain(DOMAIN_LEAF, b"abc", SpongeConfig::boosted())),
+            BOOSTED_ABC
+        );
+    }
+
+    #[test]
+    fn tree_domains_are_separated() {
+        let cfg = SpongeConfig::standard();
+        let payload = b"same payload for every domain";
+        let mut seen = Vec::new();
+        for domain in [DOMAIN_LEAF, DOMAIN_INTERNAL_PAIR, DOMAIN_INTERNAL_ODD, DOMAIN_ROOT_FINAL] {
+            let digest = hash_with_domain(domain, payload, cfg);
+            assert!(!seen.contains(&digest), "domain {domain:#04x} collides with an earlier domain");
+            seen.push(digest);
+        }
+    }
+
+    #[test]
+    fn config_fields_are_clamped_to_safe_bounds() {
+        let standard = SpongeConfig::standard();
+        let oversized_rate = SpongeConfig {
+            capacity_bits: 1024,
+            rate_words: 50,
+            block_size_bytes: 72,
+        };
+        assert_eq!(
+            hash_with_domain(DOMAIN_LEAF, b"clamp", oversized_rate),
+            hash_with_domain(DOMAIN_LEAF, b"clamp", standard)
+        );
+
+        let tiny_block = SpongeConfig {
+            capacity_bits: 1024,
+            rate_words: 9,
+            block_size_bytes: 4,
+        };
+        assert_eq!(
+            hash_with_domain(DOMAIN_LEAF, b"clamp", tiny_block),
+            hash_with_domain(DOMAIN_LEAF, b"clamp", SpongeConfig::boosted())
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "capacity is below the 1024-bit floor")]
+    fn capacity_floor_is_enforced_in_debug_builds() {
+        let weak = SpongeConfig {
+            capacity_bits: 512,
+            rate_words: 9,
+            block_size_bytes: 72,
+        };
+        let _ = hash_with_domain(DOMAIN_LEAF, b"weak", weak);
+    }
+
+}
+

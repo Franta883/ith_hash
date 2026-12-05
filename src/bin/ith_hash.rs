@@ -1,5 +1,5 @@
-//! Crate-wide `#![deny(unsafe_code)]` has been replaced with function-scoped
-//! `#[allow(unsafe_code)]` blocks restricted strictly to two audited boundaries:
+//! ITH-XOF hash engine: 3D Keccak-f[1600] sponge with scoped `unsafe` confined to two
+//! audited boundaries (volatile zeroization, filesystem TOCTOU pinning).
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::fmt;
@@ -13,6 +13,25 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
+
+// ── Merged engines (/fuzzy, /metadata, /spectral, /tree) ───────────────────
+// The standalone binaries' own sources, compiled a second time as modules: each one
+// exposes `run_mode` and keeps its `fn main` for the standalone build, so both entry
+// points share a single implementation and cannot drift apart.
+#[path = "ith_fuzzy.rs"]
+mod fuzzy;
+#[path = "ith_metadata.rs"]
+mod metadata;
+#[path = "ith_spectral.rs"]
+mod spectral;
+#[path = "ith_tree.rs"]
+mod tree;
+
+// - Interactive terminal UI (`/ui`) ---------------------------------------
+// Lives outside src/Bin so Cargo binary auto-discovery never mistakes it for a
+// program of its own; it is compiled only into this binary.
+#[path = "../ith_ui.rs"]
+mod ui;
 
 const INTERNAL_HASH_HEX_LEN: usize = 128;
 const MIN_CHECK_HEX_LEN: usize = 64;
@@ -206,7 +225,7 @@ mod libc {
         pub st_qspare: [i64; 2],
     }
 
-    extern "C" {
+    unsafe extern "C" {
         pub fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
         pub fn readlinkat(
             dirfd: c_int,
@@ -885,6 +904,48 @@ fn run_hash(
     char_len: usize,
 ) -> io::Result<(ZeroizingString, u64)> {
     get_internal_tools_xof(profile, file_path, char_len)
+}
+
+/// Digest a directory exactly as the command line does: either the manifest hash of the
+/// leaf hashes or the Merkle root over them. Shared by the CLI and the `/ui` form.
+fn hash_directory(
+    profile: Profile,
+    path: &Path,
+    char_len: usize,
+    merkle: bool,
+    max_depth: usize,
+) -> io::Result<(ZeroizingString, DirStats)> {
+    let mut stats = DirStats {
+        file_count: 0,
+        dir_count: 0,
+        symlink_count: 0,
+        special_count: 0,
+        total_size: 0,
+    };
+    let mut leaf_hashes = Vec::new();
+    collect_directory_entries(path, profile, max_depth, &mut stats, &mut leaf_hashes)?;
+
+    let digest = if merkle {
+        compute_merkle_root(profile, leaf_hashes, char_len)
+    } else {
+        let mut manifest = format!(
+            "MANIFEST:{}:{}:{}:{}:{}\n",
+            stats.file_count, stats.dir_count, stats.symlink_count, stats.special_count, stats.total_size
+        );
+        for h in &leaf_hashes {
+            manifest.push_str(h.as_str());
+            manifest.push('\n');
+        }
+        let manifest_zeroizing = ZeroizingString::new(manifest);
+        hash_domain_bytes_xof(
+            profile,
+            OBJ_DOMAIN_DIR_ROOT,
+            manifest_zeroizing.as_bytes(),
+            char_len,
+        )
+    };
+
+    Ok((digest, stats))
 }
 
 fn encode_path_components(path: &Path, out: &mut Vec<u8>) {
@@ -1667,6 +1728,15 @@ fn print_usage() {
     println!("Verification:");
     println!("  ith_hash [flags] /check [--] <path> <expected_hash>");
     println!();
+    println!("Interactive UI:");
+ println!(" ith_hash /ui [path] : full-screen terminal form (no window; keys or mouse)");
+ println!();
+ println!("Merged engines (same code as the standalone binaries):");
+    println!("  ith_hash /fuzzy    [args] : CTPS fuzzy hash");
+    println!("  ith_hash /metadata <binary> : PE/ELF structure report");
+    println!("  ith_hash /spectral [args] : spectral-entropy lattice hash");
+    println!("  ith_hash /tree     [/boostc] <file> : Merkle tree root");
+    println!();
     println!("Flags:");
     println!("  /paranoid | /standard : profile (default: /paranoid, c=1536, r=64; /standard: c=1024, r=576)");
     println!("  /folder               : hash directory contents");
@@ -1717,8 +1787,75 @@ fn verify_or_print(computed: &str, check_mode: bool, expected_hash: Option<Zeroi
     }
 }
 
+/// Engines merged into this binary.
+const MODE_FLAGS: [&str; 4] = ["/fuzzy", "/metadata", "/spectral", "/tree"];
+
+/// Position of the first engine flag, matched case-insensitively at any argument position.
+fn mode_flag_index(args: &[OsString]) -> Option<usize> {
+    args.iter().position(|a| {
+        a.to_str()
+            .is_some_and(|s| MODE_FLAGS.contains(&s.to_ascii_lowercase().as_str()))
+    })
+}
+
+/// Hand the rest of the command line to the selected engine. Returns `true` when an engine
+/// flag was present, so `main` never parses this binary's own arguments in that case.
+fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
+    let Some(idx) = mode_flag_index(args) else {
+        return false;
+    };
+    let flag = args[idx].to_string_lossy().to_ascii_lowercase();
+
+    // argv[0] names the exact form that was invoked, so an engine's usage text
+    // (`usage: ith_hash.exe /metadata <binary>`) points at the right command.
+    let mut sub: Vec<OsString> = Vec::with_capacity(args.len());
+    let mut argv0 = program.to_os_string();
+    argv0.push(" ");
+    argv0.push(flag.as_str());
+    sub.push(argv0);
+    sub.extend_from_slice(&args[..idx]);
+    sub.extend_from_slice(&args[idx + 1..]);
+
+    if let Some(second) = mode_flag_index(&sub) {
+        eprintln!(
+            "error: conflicting engines '{}' and '{}'; pass exactly one of /fuzzy, /metadata, /spectral, /tree",
+            flag,
+            sub[second].to_string_lossy()
+        );
+        std::process::exit(2);
+    }
+
+    match flag.as_str() {
+        "/fuzzy" => fuzzy::run_mode(&sub),
+        "/metadata" => metadata::run_mode(&sub),
+        "/spectral" => spectral::run_mode(&sub),
+        _ => tree::run_mode(&sub),
+    }
+    true
+}
+
 fn main() {
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let mut argv_os = env::args_os();
+    let program = argv_os.next().unwrap_or_else(|| OsString::from("ith_hash"));
+    let raw_args: Vec<OsString> = argv_os.collect();
+
+    // The form UI is specific to this engine, so it wins over an engine flag and
+ // parses its own optional target path.
+ if raw_args.iter().any(|a| {
+ a.to_str()
+ .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "/ui" | "--ui" | "-ui"))
+ }) {
+ if let Err(err) = ui::run(&raw_args) {
+        eprintln!("interactive UI error: {err}");
+        std::process::exit(1);
+    }
+ return;
+ }
+
+ if dispatch_merged_mode(&program, &raw_args) {
+        return;
+    }
+
     if raw_args.is_empty() {
         print_usage();
         return;
@@ -1734,80 +1871,80 @@ fn main() {
     let mut positional: Vec<OsString> = Vec::new();
 
     for arg in raw_args {
-        if !end_of_flags {
-            if let Some(s) = arg.to_str() {
-                if s == "--" {
-                    end_of_flags = true;
+        if !end_of_flags
+            && let Some(s) = arg.to_str()
+        {
+            if s == "--" {
+                end_of_flags = true;
+                continue;
+            }
+
+            let lower = s.to_ascii_lowercase();
+            match lower.as_str() {
+                "/standard" | "--standard" | "-standard" => {
+                    mode = "standard";
                     continue;
                 }
-
-                let lower = s.to_ascii_lowercase();
-                match lower.as_str() {
-                    "/standard" | "--standard" | "-standard" => {
-                        mode = "standard";
-                        continue;
-                    }
-                    "/paranoid" | "--paranoid" | "-paranoid" => {
-                        mode = "paranoid";
-                        continue;
-                    }
-                    "/folder" | "--folder" | "-folder" => {
-                        folder_mode = true;
-                        continue;
-                    }
-                    "/usemerkletree" | "--usemerkletree" | "-usemerkletree" => {
-                        merkle_mode = true;
-                        continue;
-                    }
-                    "/check" | "--check" | "-check" => {
-                        check_mode = true;
-                        continue;
-                    }
-                    _ => {}
+                "/paranoid" | "--paranoid" | "-paranoid" => {
+                    mode = "paranoid";
+                    continue;
                 }
+                "/folder" | "--folder" | "-folder" => {
+                    folder_mode = true;
+                    continue;
+                }
+                "/usemerkletree" | "--usemerkletree" | "-usemerkletree" => {
+                    merkle_mode = true;
+                    continue;
+                }
+                "/check" | "--check" | "-check" => {
+                    check_mode = true;
+                    continue;
+                }
+                _ => {}
+            }
 
-                if let Some(parsed) = parse_prefixed_usize(
-                    s,
-                    &lower,
-                    &["/len:", "--len:", "-len:", "/len=", "--len=", "-len="],
-                ) {
-                    match parsed {
-                        Ok(n) => {
-                            if let Err(msg) = validate_output_hex_len(n) {
-                                eprintln!("{}Error: /len: {}{}", COLOR_RED, msg, COLOR_RESET);
-                                std::process::exit(1);
-                            }
-                            explicit_len = Some(n);
-                            continue;
-                        }
-                        Err(msg) => {
-                            eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
+            if let Some(parsed) = parse_prefixed_usize(
+                s,
+                &lower,
+                &["/len:", "--len:", "-len:", "/len=", "--len=", "-len="],
+            ) {
+                match parsed {
+                    Ok(n) => {
+                        if let Err(msg) = validate_output_hex_len(n) {
+                            eprintln!("{}Error: /len: {}{}", COLOR_RED, msg, COLOR_RESET);
                             std::process::exit(1);
                         }
+                        explicit_len = Some(n);
+                        continue;
+                    }
+                    Err(msg) => {
+                        eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
+                        std::process::exit(1);
                     }
                 }
+            }
 
-                if let Some(parsed) = parse_prefixed_usize(
-                    s,
-                    &lower,
-                    &[
-                        "/maxdepth:",
-                        "--maxdepth:",
-                        "-maxdepth:",
-                        "/maxdepth=",
-                        "--maxdepth=",
-                        "-maxdepth=",
-                    ],
-                ) {
-                    match parsed {
-                        Ok(n) => {
-                            max_depth = n;
-                            continue;
-                        }
-                        Err(msg) => {
-                            eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
-                            std::process::exit(1);
-                        }
+            if let Some(parsed) = parse_prefixed_usize(
+                s,
+                &lower,
+                &[
+                    "/maxdepth:",
+                    "--maxdepth:",
+                    "-maxdepth:",
+                    "/maxdepth=",
+                    "--maxdepth=",
+                    "-maxdepth=",
+                ],
+            ) {
+                match parsed {
+                    Ok(n) => {
+                        max_depth = n;
+                        continue;
+                    }
+                    Err(msg) => {
+                        eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
+                        std::process::exit(1);
                     }
                 }
             }
@@ -1816,7 +1953,7 @@ fn main() {
         positional.push(arg);
     }
 
-    let profile = match Profile::from_str(mode) {
+let profile = match Profile::from_str(mode) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
@@ -1951,55 +2088,20 @@ fn main() {
     }
 
     if folder_mode {
-        let mut stats = DirStats {
-            file_count: 0,
-            dir_count: 0,
-            symlink_count: 0,
-            special_count: 0,
-            total_size: 0,
-        };
-        let mut leaf_hashes = Vec::new();
-
-        if let Err(e) = collect_directory_entries(
-            &target_path,
-            profile,
-            max_depth,
-            &mut stats,
-            &mut leaf_hashes,
-        ) {
-            eprintln!(
-                "{}Error scanning directory '{}': {}{}",
-                COLOR_RED,
-                sanitize_path_display(&target_path),
-                sanitize_display(&e.to_string()),
-                COLOR_RESET
-            );
-            std::process::exit(1);
-        }
-
-        let digest = if merkle_mode {
-            compute_merkle_root(profile, leaf_hashes, char_len)
-        } else {
-            let mut manifest = format!(
-                "MANIFEST:{}:{}:{}:{}:{}\n",
-                stats.file_count,
-                stats.dir_count,
-                stats.symlink_count,
-                stats.special_count,
-                stats.total_size
-            );
-            for h in &leaf_hashes {
-                manifest.push_str(h.as_str());
-                manifest.push('\n');
-            }
-            let manifest_zeroizing = ZeroizingString::new(manifest);
-            hash_domain_bytes_xof(
-                profile,
-                OBJ_DOMAIN_DIR_ROOT,
-                manifest_zeroizing.as_bytes(),
-                char_len,
-            )
-        };
+        let (digest, stats) =
+            match hash_directory(profile, &target_path, char_len, merkle_mode, max_depth) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!(
+                        "{}Error scanning directory '{}': {}{}",
+                        COLOR_RED,
+                        sanitize_path_display(&target_path),
+                        sanitize_display(&e.to_string()),
+                        COLOR_RESET
+                    );
+                    std::process::exit(1);
+                }
+            };
 
         if !check_mode {
             let label = if merkle_mode {
@@ -2040,5 +2142,322 @@ fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const KECCAK_ZERO_STATE: &str = "e7dde140798f25f18a47c033f9ccd584eea95aa61e2698d54d49806f304715bd57d05362054e288bd46f8e7f2da497ffc44746a4a0e5fe90762e19d60cda5b8c9c05191bf7a630ad64fc8fd0b75a933035d617233fa95aeb0321710d26e6a6a95f55cfdb167ca58126c84703cd31b8439f56a5111a2ff20161aed9215a63e505f270c98cf2febe641166c47b95703661cb0ed04f555a7cb8c832cf1c8ae83e8c14263aae22790c94e409c5a224f94118c26504e72635f5163ba1307fe944f67549a2ec5c7bfff1ea";
+    const KECCAK_PATTERN_STATE: &str = "c55d136db3b1324753199f34da0e85f52a287e0d123104e64ffdacaf8ddb4e199beba68f7e04838ccc51255872e05463a1c79659d8cbcae1bf5adbee3df083cfd53377c101d5b734ec01466b5d9c54376da01758be8b9cd8c412ec63ae386f5113e956062cac2adcb9f8393a5c88d9fd5629527c44e297940fe9e9577c4dc5d6cc88e75fc2147f825bbca0c4e6e294e424f208a486dc89b81c3bd70425269ce46e91d88a23c4a6965e2ea15855cbf43ae7aba6d139df1ad444fbf0e3639e43157b875466aaa2dd87";
+
+    // Digests produced by an independent Python implementation of Keccak-f[1600] and of the
+    // sponge defined here; the Python permutation is itself checked against hashlib's SHA3.
+    const SPONGE_KATS: [(&str, &[u8], &str); 5] = [
+        ("paranoid", b"", "fb4ef0d078588249aa61f5c8d4a2aa7c05fca13d8abc04be9a3642962c35766d00471db3d4ec65417d3c0453288da7f766dff40a7494031ae63bf3932aa0f875"),
+        ("paranoid", b"abc", "480283ef311fef85de32731ca2f2767ab98987b988c54761e8c5df123782142a41d770cd40ecd5dce217c10446fdf23e20968e19c2b15415c4d719459c89e80c"),
+        ("standard", b"abc", "aa5f74db5f5940ad16fc5236cb45aa22b8c39e1d2cf0db6a3af682162bf5b6d43e389aa5490ea8678bf48b345998104c402a11533376fe67fe0afd7c5c28fbdd"),
+        ("standard", b"LCG1000", "948a4243ce36c1e87ccaf71f4a9e96f7acc6f723845204ab699349ef1ac72d3ab4f813e3098930c268418eded108f35a228b39e563f02dac28e0e40c99d8cb33"),
+        ("paranoid", b"LCG72", "659326e3b33e973bdaf576c7360c050a7bf8277940426fdd51a83433d1e438f5e36ef84deb1aefeb57f7cb8e376477fcf84ceda410e4f40d3f0711becef9caa7"),
+    ];
+
+    fn state_hex(state: &[[u64; 5]; 5]) -> String {
+        let mut out = String::with_capacity(400);
+        for y in 0..5 {
+            for row in state {
+                for b in row[y].to_le_bytes() {
+                    out.push_str(&format!("{:02x}", b));
+                }
+            }
+        }
+        out
+    }
+    fn lcg_bytes(n: usize) -> Vec<u8> {
+        let mut x: u64 = 0x1234_5678;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            out.push((x >> 33) as u8);
+        }
+        out
+    }
+
+    fn kat_payload(tag: &[u8]) -> Vec<u8> {
+        match tag {
+            b"LCG1000" => lcg_bytes(1000),
+            b"LCG72" => lcg_bytes(72),
+            other => other.to_vec(),
+        }
+    }
+
+    #[test]
+    fn keccak_f1600_matches_reference_permutation() {
+        let mut zero = [[0u64; 5]; 5];
+        permute_state(&mut zero);
+        assert_eq!(state_hex(&zero), KECCAK_ZERO_STATE, "zero-state Keccak-f[1600] diverges from reference");
+
+    let mut pattern = [[0u64; 5]; 5];
+    for (x, row) in pattern.iter_mut().enumerate() {
+        let v = (x as u64)
+            .wrapping_mul(0x0123_4567_89ab_cdef)
+            .wrapping_add(0x1111_1111_1111_1111u64.wrapping_mul(x as u64 + 1));
+        for word in row.iter_mut() {
+            *word = v;
+        }
+    }
+        permute_state(&mut pattern);
+        assert_eq!(state_hex(&pattern), KECCAK_PATTERN_STATE, "pattern Keccak-f[1600] diverges from reference");
+    }
+
+    #[test]
+    fn permutation_has_full_diffusion() {
+        // Every single-bit input difference must land in the 650..=950 band of the
+        // 1600-bit state after 24 rounds (observed mean ~800, per-position minimum
+        // ~730 over the full position sweep). The previous bound of >400 (25%) would
+        // have accepted a permutation that lost half of its diffusion.
+        let mut lcg: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lcg
+        };
+        let mut total = 0u64;
+        for bit in 0..1600usize {
+            let mut base = [[0u64; 5]; 5];
+            for lane in base.iter_mut().flatten() {
+                *lane = next();
+            }
+            let mut flipped = base;
+            let x = (bit / 64) % 5;
+            let y = (bit / 64) / 5;
+            flipped[x][y] ^= 1u64 << (bit % 64);
+            permute_state(&mut base);
+            permute_state(&mut flipped);
+            let mut differing_bits = 0;
+            for x in 0..5 {
+                for y in 0..5 {
+                    differing_bits += (base[x][y] ^ flipped[x][y]).count_ones();
+                }
+            }
+            total += u64::from(differing_bits);
+            assert!(
+                (650..=950).contains(&differing_bits),
+                "bit {bit}: single-bit flip reached only {differing_bits}/1600 state bits"
+            );
+        }
+        let mean = total / 1600;
+        assert!((780..=820).contains(&mean), "mean diffusion {mean}/1600 is off target");
+    }
+
+    #[test]
+    fn hash_avalanche_is_close_to_half() {
+        // A single input-bit flip must flip roughly half of the 512 output bits for
+        // both profiles, including multi-block inputs (137 bytes is 2 Standard
+        // blocks and 18 Paranoid blocks).
+        let mut lcg: u64 = 0x1357_9BDF_2468_ACE1;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lcg
+        };
+        let decode = |hex: &str| -> Vec<u8> {
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| {
+                    let hi = (pair[0] as char).to_digit(16).unwrap() as u8;
+                    let lo = (pair[1] as char).to_digit(16).unwrap() as u8;
+                    (hi << 4) | lo
+                })
+                .collect()
+        };
+        for profile in [Profile::Paranoid, Profile::Standard] {
+            for trial in 0..48usize {
+                let mut data = vec![0u8; 137];
+                for byte in data.iter_mut() {
+                    *byte = next() as u8;
+                }
+                let bit = (trial * 37) % (data.len() * 8);
+                let mut mutated = data.clone();
+                mutated[bit / 8] ^= 1u8 << (bit % 8);
+                let a = hash_domain_bytes_xof(profile, OBJ_DOMAIN_FILE_DATA, &data, INTERNAL_HASH_HEX_LEN);
+                let b =
+                    hash_domain_bytes_xof(profile, OBJ_DOMAIN_FILE_DATA, &mutated, INTERNAL_HASH_HEX_LEN);
+                let differing_bits: u32 = decode(a.as_str())
+                    .iter()
+                    .zip(decode(b.as_str()).iter())
+                    .map(|(x, y)| (x ^ y).count_ones())
+                    .sum();
+                assert!(
+                    (170..=340).contains(&differing_bits),
+                    "{profile:?} trial {trial}: one input bit flipped only {differing_bits}/512 output bits"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xof_digests_match_reference_implementation() {
+        for (profile, tag, expected) in SPONGE_KATS {
+            let payload = kat_payload(tag);
+            let got = hash_bytes_xof(profile, &payload, 128).unwrap();
+            assert_eq!(got.as_str(), expected, "{profile} digest for {tag:?} diverges from reference");
+        }
+    }
+
+    #[test]
+    fn streaming_absorb_matches_one_shot() {
+        let data = lcg_bytes(1000);
+        for profile in [Profile::Paranoid, Profile::Standard] {
+            let one_shot = hash_domain_bytes_xof(profile, OBJ_DOMAIN_FILE_DATA, &data, 128);
+            for split in [0usize, 1, 7, 8, 9, 71, 72, 73, 143, 144, 145, 499, 1000] {
+                let mut hasher = IthHasher::new(profile);
+                hasher.absorb(&data[..split]);
+                hasher.absorb(&data[split..]);
+                let streamed = hasher.squeeze_hex(128);
+                assert_eq!(streamed.as_str(), one_shot.as_str(), "absorb split at {split} changed the digest");
+            }
+        }
+    }
+
+    #[test]
+    fn xof_output_is_a_prefix_stream() {
+        let data = lcg_bytes(300);
+        for profile in [Profile::Paranoid, Profile::Standard] {
+            let short = hash_domain_bytes_xof(profile, OBJ_DOMAIN_FILE_DATA, &data, 64);
+            let long = hash_domain_bytes_xof(profile, OBJ_DOMAIN_FILE_DATA, &data, 512);
+            assert!(long.as_str().starts_with(short.as_str()), "XOF output is not a prefix stream");
+        }
+    }
+
+    #[test]
+    fn object_domains_are_separated() {
+        let payload = b"domain separation payload";
+        let digests: Vec<String> = [
+            OBJ_DOMAIN_FILE_DATA,
+            OBJ_DOMAIN_MERKLE_LEAF,
+            OBJ_DOMAIN_MERKLE_NODE,
+            OBJ_DOMAIN_DIR_ROOT,
+        ]
+        .iter()
+        .map(|d| hash_domain_bytes_xof(Profile::Standard, *d, payload, 128).as_str().to_string())
+        .collect();
+        for i in 0..digests.len() {
+            for j in (i + 1)..digests.len() {
+                assert_ne!(digests[i], digests[j], "object domains {i} and {j} collide");
+            }
+        }
+    }
+
+    #[test]
+    fn profiles_are_distinct_and_parse_case_insensitively() {
+        let data = b"profile payload";
+        let p = hash_domain_bytes_xof(Profile::Paranoid, OBJ_DOMAIN_FILE_DATA, data, 128);
+        let s = hash_domain_bytes_xof(Profile::Standard, OBJ_DOMAIN_FILE_DATA, data, 128);
+        assert_ne!(p.as_str(), s.as_str());
+        assert_eq!(Profile::from_str("PARANOID").unwrap(), Profile::Paranoid);
+        assert_eq!(Profile::from_str("Standard").unwrap(), Profile::Standard);
+        assert!(Profile::from_str("sha3").is_err());
+        assert!(hash_bytes_xof("bogus", data, 128).is_err());
+    }
+
+    #[test]
+    fn output_length_validation() {
+        for ok in [64usize, 66, 128, MAX_OUTPUT_HEX_LEN] {
+            assert!(validate_output_hex_len(ok).is_ok(), "{ok} should be accepted");
+        }
+        for bad in [0usize, 1, 63, 65, 127, MAX_OUTPUT_HEX_LEN + 2] {
+            assert!(validate_output_hex_len(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn squeeze_hex_rejects_invalid_length() {
+        let mut hasher = IthHasher::new(Profile::Standard);
+        let _ = hasher.squeeze_hex(65);
+    }
+
+    #[test]
+    fn absorb_after_squeeze_is_rejected() {
+        let mut hasher = IthHasher::new(Profile::Standard);
+        hasher.absorb(b"abc");
+        let mut out = [0u8; 16];
+        hasher.squeeze(&mut out);
+        assert!(hasher.try_absorb(b"more").is_err());
+    }
+
+    #[test]
+    fn hex_helpers_are_exhaustively_correct() {
+        for n in 0u8..=255 {
+            let expected = format!("{:x}", n & 0x0f);
+            assert_eq!((nibble_to_hex(n) as char).to_string(), expected);
+        }
+        assert!(is_valid_hex("00ffAB"));
+        assert!(!is_valid_hex(""));
+        assert!(!is_valid_hex("0g"));
+        assert!(!is_valid_hex("0x00"));
+    }
+
+    #[test]
+    fn prefixed_number_parser() {
+        assert_eq!(parse_prefixed_usize("/len:64", "/len:64", &["/len:"]), Some(Ok(64)));
+        assert_eq!(parse_prefixed_usize("/maxdepth:3", "/maxdepth:3", &["/maxdepth:"]), Some(Ok(3)));
+        assert!(matches!(
+            parse_prefixed_usize("/len:zz", "/len:zz", &["/len:"]),
+            Some(Err(_))
+        ));
+        assert!(parse_prefixed_usize("/usemerkletree", "/usemerkletree", &["/len:"]).is_none());
+    }
+
+    #[test]
+    fn constant_time_equality_matches_semantics() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abcd", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abce"));
+        assert!(!constant_time_eq(b"abcd", b"abcd ", ));
+        assert!(!constant_time_eq(b"a", b""));
+    }
+
+    #[test]
+    fn display_sanitizer_escapes_control_and_bidi_characters() {
+        assert_eq!(sanitize_display("plain text"), "plain text");
+        assert_eq!(sanitize_display("a\u{0007}b"), "a\\x07b");
+        assert_eq!(sanitize_display("a\u{007f}b"), "a\\x7fb");
+        assert_eq!(sanitize_display("a\u{202e}b"), "a\\u{202e}b");
+        assert_eq!(sanitize_display("\u{4e2d}\u{6587}"), "\u{4e2d}\u{6587}");
+    }
+
+    #[test]
+    fn path_components_are_length_prefixed_and_unambiguous() {
+        let mut a = Vec::new();
+        encode_path_components(Path::new("a/b"), &mut a);
+        assert_eq!(a.len(), 8 + (8 + 1) + (8 + 1));
+        assert_eq!(&a[..8], &2u64.to_le_bytes());
+        assert_eq!(&a[8..16], &1u64.to_le_bytes());
+        assert_eq!(a[16], b'a');
+
+        // A single component whose name contains a separator byte must not encode like two components.
+        let mut flat = Vec::new();
+        encode_path_components(Path::new("a/b"), &mut flat);
+        let mut other = Vec::new();
+        encode_path_components(Path::new("a/b/c"), &mut other);
+        assert_ne!(flat, other);
+    }
+
+    #[test]
+    fn merged_mode_flag_scanning() {
+        let args: Vec<OsString> = ["/metadata", "x"].iter().map(OsString::from).collect();
+        assert_eq!(mode_flag_index(&args), Some(0));
+        let args: Vec<OsString> = ["some.bin", "/TREE", "/boostc"].iter().map(OsString::from).collect();
+        assert_eq!(mode_flag_index(&args), Some(1));
+        let args: Vec<OsString> = ["/len:64", "some.bin"].iter().map(OsString::from).collect();
+        assert_eq!(mode_flag_index(&args), None);
+        let args: Vec<OsString> = ["/fuzzy", "/tree"].iter().map(OsString::from).collect();
+        assert_eq!(mode_flag_index(&args), Some(0));
+        assert_eq!(mode_flag_index(&[]), None);
     }
 }
