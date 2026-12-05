@@ -33,6 +33,11 @@ mod tree;
 #[path = "../ith_ui.rs"]
 mod ui;
 
+// - CM-KDFv2 (`/kdf`) -----------------------------------------------------
+// Kept outside src/Bin so Cargo does not treat it as a separate binary.
+#[path = "../ith_kdf.rs"]
+mod kdf;
+
 const INTERNAL_HASH_HEX_LEN: usize = 128;
 const MIN_CHECK_HEX_LEN: usize = 64;
 const MAX_OUTPUT_HEX_LEN: usize = 1_048_576;
@@ -404,7 +409,7 @@ impl fmt::Display for ZeroizingString {
 
 impl fmt::Debug for ZeroizingString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
+        f.write_str("ZeroizingString([redacted])")
     }
 }
 
@@ -1728,11 +1733,15 @@ fn print_usage() {
     println!("Verification:");
     println!("  ith_hash [flags] /check [--] <path> <expected_hash>");
     println!();
+    println!("Key derivation:");
+    println!("  ith_hash /kdf [/t:<passes>] [/m:<blocks>] [/p:<lanes>] [/len:<bytes>] [/raw] [--] <password> <salt> [context]");
+    println!();
     println!("Interactive UI:");
- println!(" ith_hash /ui [path] : full-screen terminal form (no window; keys or mouse)");
- println!();
- println!("Merged engines (same code as the standalone binaries):");
+    println!("  ith_hash /ui [path] : full-screen terminal form (no window; keys or mouse)");
+    println!();
+    println!("Merged engines (same code as the standalone binaries):");
     println!("  ith_hash /fuzzy    [args] : CTPS fuzzy hash");
+    println!("  ith_hash /kdf      [args] : CM-KDFv2 memory-hard key derivation");
     println!("  ith_hash /metadata <binary> : PE/ELF structure report");
     println!("  ith_hash /spectral [args] : spectral-entropy lattice hash");
     println!("  ith_hash /tree     [/boostc] <file> : Merkle tree root");
@@ -1742,6 +1751,7 @@ fn print_usage() {
     println!("  /folder               : hash directory contents");
     println!("  /usemerkletree        : compute Merkle root (requires /folder)");
     println!("  /check                : verify <path> against <expected_hash> (defaults strictly to {} chars unless /len:<N> is set)", INTERNAL_HASH_HEX_LEN);
+    println!("  /kdf                  : CM-KDFv2; accepts /t:<n>, /m:<blocks>, /p:<lanes>, /len:<bytes>, /raw");
     println!(
         "  /len:<N>              : explicit even output/expected hex length ({}..={}, even only)",
         MIN_CHECK_HEX_LEN, MAX_OUTPUT_HEX_LEN
@@ -1788,14 +1798,30 @@ fn verify_or_print(computed: &str, check_mode: bool, expected_hash: Option<Zeroi
 }
 
 /// Engines merged into this binary.
-const MODE_FLAGS: [&str; 4] = ["/fuzzy", "/metadata", "/spectral", "/tree"];
+const MODE_FLAGS: [&str; 5] = ["/fuzzy", "/kdf", "/metadata", "/spectral", "/tree"];
 
-/// Position of the first engine flag, matched case-insensitively at any argument position.
+/// Position of the first engine flag before any `--`, matched case-insensitively.
+///
+/// Arguments after `--` are positional and may legitimately look like engine
+/// flags (a KDF salt or password, for example), so they must not dispatch.
 fn mode_flag_index(args: &[OsString]) -> Option<usize> {
-    args.iter().position(|a| {
-        a.to_str()
-            .is_some_and(|s| MODE_FLAGS.contains(&s.to_ascii_lowercase().as_str()))
-    })
+    args.iter()
+        .take_while(|a| a.to_str() != Some("--"))
+        .position(|a| {
+            a.to_str()
+                .is_some_and(|s| MODE_FLAGS.contains(&s.to_ascii_lowercase().as_str()))
+        })
+}
+
+/// Whether `/ui` (or one of its spellings) appears before any `--`.
+fn ui_flag_requested(args: &[OsString]) -> bool {
+    args.iter()
+        .take_while(|a| a.to_str() != Some("--"))
+        .any(|a| {
+            a.to_str().is_some_and(|s| {
+                matches!(s.to_ascii_lowercase().as_str(), "/ui" | "--ui" | "-ui")
+            })
+        })
 }
 
 /// Hand the rest of the command line to the selected engine. Returns `true` when an engine
@@ -1818,7 +1844,7 @@ fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
 
     if let Some(second) = mode_flag_index(&sub) {
         eprintln!(
-            "error: conflicting engines '{}' and '{}'; pass exactly one of /fuzzy, /metadata, /spectral, /tree",
+            "error: conflicting engines '{}' and '{}'; pass exactly one of /fuzzy, /kdf, /metadata, /spectral, /tree",
             flag,
             sub[second].to_string_lossy()
         );
@@ -1827,6 +1853,7 @@ fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
 
     match flag.as_str() {
         "/fuzzy" => fuzzy::run_mode(&sub),
+        "/kdf" => kdf::run_mode(&sub),
         "/metadata" => metadata::run_mode(&sub),
         "/spectral" => spectral::run_mode(&sub),
         _ => tree::run_mode(&sub),
@@ -1840,19 +1867,16 @@ fn main() {
     let raw_args: Vec<OsString> = argv_os.collect();
 
     // The form UI is specific to this engine, so it wins over an engine flag and
- // parses its own optional target path.
- if raw_args.iter().any(|a| {
- a.to_str()
- .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "/ui" | "--ui" | "-ui"))
- }) {
- if let Err(err) = ui::run(&raw_args) {
-        eprintln!("interactive UI error: {err}");
-        std::process::exit(1);
+    // parses its own optional target path.
+    if ui_flag_requested(&raw_args) {
+        if let Err(err) = ui::run(&raw_args) {
+            eprintln!("interactive UI error: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
- return;
- }
 
- if dispatch_merged_mode(&program, &raw_args) {
+    if dispatch_merged_mode(&program, &raw_args) {
         return;
     }
 
@@ -2459,5 +2483,20 @@ mod tests {
         let args: Vec<OsString> = ["/fuzzy", "/tree"].iter().map(OsString::from).collect();
         assert_eq!(mode_flag_index(&args), Some(0));
         assert_eq!(mode_flag_index(&[]), None);
+
+        // Everything after `--` is positional, including slash-looking KDF inputs.
+        let args: Vec<OsString> = ["/kdf", "--", "/tree", "salt"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(mode_flag_index(&args), Some(0));
+        let args: Vec<OsString> = ["--", "/tree"].iter().map(OsString::from).collect();
+        assert_eq!(mode_flag_index(&args), None);
+        assert!(!ui_flag_requested(&args));
+
+        let args: Vec<OsString> = ["/ui", "--", "/tree"].iter().map(OsString::from).collect();
+        assert!(ui_flag_requested(&args));
+        let args: Vec<OsString> = ["--", "/ui"].iter().map(OsString::from).collect();
+        assert!(!ui_flag_requested(&args));
     }
 }
