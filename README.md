@@ -1,19 +1,18 @@
 # ith_hash
 
-> Current version: v4.5.0
+> Current version: v4.6.0
 
-A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus four additional engines that are reachable through flags on the same binary or as their own executables: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool, and a PE/ELF structural report.
+A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus five additional engines: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool, a PE/ELF structural report, and CM-KDFv2, a parallel memory-hard key-derivation function. The first four also ship as standalone executables; CM-KDFv2 is reached through `/kdf` and the interactive UI.
 
-> Scope note: only the default engine is a general-purpose cryptographic hash. `/spectral` and `/fuzzy` are similarity fingerprints and are intentionally not collision resistant. See [Security notes](#security-notes).
+> Scope note: only the default engine is a general-purpose cryptographic hash, and CM-KDFv2 is the only key-derivation construction. `/spectral` and `/fuzzy` are similarity fingerprints and are intentionally not collision resistant. See [Security notes](#security-notes).
 
 ## What's new
 
-- **One entry point, five engines.** `ith_hash` now dispatches `/tree`, `/spectral`, `/fuzzy`, and `/metadata` to the same code paths as the standalone executables. Exactly one engine flag may be supplied, and `/ui` takes precedence.
-- **Retired profile binaries.** The separate `ith_paranoid` and `ith_standard` executables are gone. Choose a profile on `ith_hash` with `/paranoid` (default) or `/standard`.
-- **Full-screen `/ui`.** The current console can host a file/folder/Merkle form with profile, output length, a 16-colour or custom accent picker, and a filesystem browser. Redirected consoles get the equivalent line menu.
+- **One entry point, six engines.** `ith_hash` dispatches `/tree`, `/spectral`, `/fuzzy`, and `/metadata` to the same code paths as the standalone engines, and `/kdf` to CM-KDFv2. Exactly one engine flag may be supplied, and `/ui` takes precedence.
+- **CM-KDFv2.** `/kdf` adds a parallel memory-hard key-derivation function: 1024-byte blocks, p memory lanes, four slice barriers per pass, a 512-bit seed, and a feedback-hash output stage. Defaults are t=3, m=65536 blocks (64 MiB), p=4, and a 32-byte OKM.
+- **Full-screen `/ui`.** The current console can host file, folder, and Merkle forms with profile and output-length controls, plus a dedicated CM-KDFv2 form with its own cost parameters. The file modes share the 16-colour/custom accent picker and the filesystem browser; CM-KDFv2 uses the same colour picker. Redirected consoles get the equivalent line menu.
 - **Harder diffusion checks.** Exhaustive single-bit sweeps now cover all 1600 state bits of the sponge and tree permutations and all 1024 state bits of the spectral permutation, with additional hash-level avalanche checks for both profiles. The spectral NTT uses the primitive 64th root of unity, `2^39`.
-- **Removed the DOSKEY installer.** `DOSKEY_installer.ps1` no longer ships; set up any command aliases directly if you still want them.
-- **Documentation rebuilt.** This README now matches the code: the default engine is documented as a genuine Keccak-f[1600] sponge with the real rate/capacity values, and the spectral, fuzzy, and tree designs are described for what they are.
+- **Documentation rebuilt.** This README now matches the code: the default engine is documented as a genuine Keccak-f[1600] sponge with the real rate/capacity values, and the spectral, fuzzy, tree, and CM-KDFv2 designs are described for what they are.
 
 ## Engines
 
@@ -24,6 +23,7 @@ A single-crate, dependency-free hashing toolkit for Windows consoles (it also bu
 | Spectral lattice | `/spectral` / `ith_spectral` | 128 hex chars + 256 hex chars | similarity fingerprint (rigid root + fuzzy mask) |
 | CTPS fuzzy | `/fuzzy` / `ith_fuzzy` | up to 64-char signature segments | similarity signature and `/compare` |
 | Metadata | `/metadata` / `ith_metadata` | text report + structural SHA-256 | PE/ELF structure summary |
+| CM-KDFv2 | `/kdf` | `2ℓ` hex chars (default 64 = 32-byte OKM) | parallel memory-hard key derivation |
 
 ## Requirements
 
@@ -40,12 +40,14 @@ cargo build --release
 Five binaries are produced in `target\release\`:
 
 ```text
-ith_hash.exe       main entry point (default sponge engine + merged engines)
+ith_hash.exe       main entry point (default sponge engine + merged engines + /kdf)
 ith_tree.exe       standalone Merkle tree engine
 ith_spectral.exe   standalone spectral-entropy engine
 ith_metadata.exe   standalone PE/ELF report
 ith_fuzzy.exe      standalone CTPS fuzzy hash / compare
 ```
+
+CM-KDFv2 is compiled into `ith_hash.exe`; there is no separate `ith_kdf.exe`.
 
 Run the main binary through Cargo with `cargo run --release -- <args>`.
 
@@ -64,6 +66,12 @@ ith_hash.exe /standard "C:\path\to\file.bin"
 # directory content hash and Merkle root
 ith_hash.exe /folder "C:\path\to\dir"
 ith_hash.exe /folder /usemerkletree "C:\path\to\dir"
+
+# CM-KDFv2: default 32-byte OKM from UTF-8 password, salt, and optional context
+ith_hash.exe /kdf "correct horse battery staple" "random-salt" "context"
+
+# CM-KDFv2 with explicit cost parameters and hex-only output
+ith_hash.exe /kdf /t:4 /m:131072 /p:8 /len:64 /raw "password" "salt"
 
 # merged engines
 ith_hash.exe /tree "C:\path\to\file.bin"
@@ -120,11 +128,27 @@ ith_hash.exe /check /len:64 "C:\path\to\file.bin" <64-hex-digest>
 - `/check` defaults strictly to the canonical 128-hex (512-bit) length. To verify any other length, pass the same `/len:<N>` that produced it.
 - The expected string must be ASCII hexadecimal and exactly the requested length.
 - The comparison is constant-time. On success it prints `[OK] Hash matches!`; on failure it prints `[FAIL]` with both digests and exits `1`.
-- `/check` recomputes the **default engine** output only. It cannot verify `/tree`, `/spectral`, `/fuzzy`, or `/metadata` output.
+- `/check` recomputes the **default engine** output only. It cannot verify `/tree`, `/spectral`, `/fuzzy`, `/metadata`, or `/kdf` output.
 
 ## Merged engines
 
-The engine flags may appear anywhere on the command line and are matched case-insensitively. They hand the rest of the arguments to the corresponding engine, exactly like the standalone binary of the same code. Supply exactly one engine flag; supplying two is an error (exit `2`). `/ui` takes precedence over every engine flag.
+The engine flags may appear anywhere before `--` and are matched case-insensitively. They hand the rest of the arguments to the corresponding engine: the four standalone engines behave exactly like their own executable, and `/kdf` is built into `ith_hash`. Supply exactly one engine flag; supplying two is an error (exit `2`). `/ui` takes precedence over every engine flag. Arguments after `--` are positional, so a password or salt that starts with `/` can be passed there.
+
+### `/kdf` - CM-KDFv2
+
+```text
+ith_hash /kdf [/t:<N>] [/m:<blocks>] [/p:<N>] [/len:<bytes>] [/raw] [--] <password> <salt> [context]
+```
+
+- H is the default engine's Keccak-f[1600] sponge, fixed to the **standard** profile (576-bit rate, 1024-bit capacity) with dedicated KDF domain bytes. The master seed is 512 bits.
+- `t` is the number of mixing passes (`1..=1000000`, default `3`). `m` is the total memory in 1024-byte blocks (default `65536` = 64 MiB; maximum `1048576` = 1 GiB) and must be a multiple of `4p`. `p` is the number of lanes/threads (`1..=64`, default `4`). `ℓ` is the OKM length in bytes (`1..=1048576`, default `32`). Each lane holds `q = m/p` blocks, split into four equal slices.
+- `K0 = H(enc(t) || enc(m) || enc(p) || enc(ℓ) || enc(|S|) || S || enc(|P|) || P || enc(|C|) || C)`, where `enc` is a 64-bit little-endian integer and `S`, `P`, `C` are the UTF-8 salt, password, and optional context. Each lane block starts as `H(K0 || enc(i) || enc(j))`.
+- For each pass and slice, the p workers update their own lane. `alpha = B_prev[0] mod p` (forced to the own lane in the first slice of pass 1), and `beta` is selected from a lane-dependent window by `(B_prev[1] * (r + j + sigma)) mod |W|`. Other-lane windows exclude the slice currently being written; own-lane pass 1 is restricted to earlier columns (falling back to the current column when none exist), and later passes exclude the immediate predecessor. One barrier separates slices. `B[i][j] = Phi(B[i][j-1], B[alpha][beta]) xor B[i][j]`.
+- The block compression is expressed over 16 eight-word vectors: `C[k] = M(A[k] xor B[(k+1) mod 16], B[k] + A[(k+7) mod 16])` and `M(x,y) = ((x + y) xor rol(x*y, 19)) + rol(x xor y, 37)`, with wrapping 64-bit arithmetic. The portable Rust implementation keeps the same eight-word vector structure and leaves vectorization to the compiler; no target-specific intrinsics are required.
+- The final fold XORs every lane's last block into `A_final`. `T1 = H(K0 || A_final || enc(1))`, `Tk = H(T(k-1) || A_final || enc(k))`, and the OKM is the requested prefix of `T1 || T2 || ...`.
+- Same inputs and parameters produce the same OKM. `p` is part of the seed, so changing the lane count changes the output even when the total memory is the same.
+- `/raw` prints only the OKM hex. With `--`, passwords or salts that start with `/` are accepted as positional arguments.
+- CM-KDFv2 has no standalone executable; it is available as `ith_hash /kdf` and in `/ui`.
 
 ### `/tree` - parallel Merkle root
 
@@ -183,22 +207,27 @@ ith_hash /metadata <binary_path>
 ith_hash /ui [optional-path]
 ```
 
-`/ui` turns the current console into a selectable form: mode (file, folder, folder Merkle), profile, output length (blank = automatic 128 hex), and accent colour. Nothing is launched in a second window and no child process is spawned; the previous prompt state is restored on exit.
+`/ui` turns the current console into a selectable form: mode (file, folder, folder Merkle, CM-KDFv2), profile when applicable, output length (blank = automatic 128 hex), and accent colour. In CM-KDFv2 mode the form takes password, salt, optional context, passes, memory blocks, lanes, and OKM bytes; the passphrase is masked. Nothing is launched in a second window and no child process is spawned; the previous prompt state is restored on exit.
 
 - **Browse files** walks the drives, the home directory, and the current directory; `.` toggles hidden entries, `/` filters the list, `g` goes to a typed path, `Backspace` goes up, and `s` selects the current folder.
 - `Ctrl+V` pastes into path fields.
 - Accent colours: the 16 classic console colour names, `#RRGGBB` / `RRGGBB`, or `rgb(r,g,b)` / `r,g,b`. Very dark choices are lightened for readability.
 - Keys: `Up`/`Down` move, `Left`/`Right` change a value, `Enter` opens/activates, `Tab`/`Shift+Tab` cycle fields, `Esc` goes back or cancels, `q` quits. Mouse clicks and scrolling work too.
-- On the result screen: `c` copies, `r` runs again, `Esc` returns to the form, `q` quits.
+- On the result screen: `c` copies, `r` runs again, `Esc` returns to the form, `q` quits. KDF results also show the `t`, `m`, and `p` values used.
+- The line menu does not hide the passphrase typed at `pass`; use the full-screen form for shoulder-surfing-sensitive input.
 
 The full-screen form needs a real console on both stdin and stdout. With redirected streams or no VT support, the same settings are offered as a plain line menu instead:
 
 ```text
-mode <file|folder|merkle>   profile <paranoid|standard>
-path <target>               len <n|auto>
+mode <file|folder|merkle|kdf>   profile <paranoid|standard>
+path <target>                   len <n|auto>
 color <name|#rrggbb|rgb(r,g,b)>
+KDF: pass <text>   salt <text>   context <text>
+     t <passes>    m <blocks>   p <lanes>   len <bytes>
 ls [folder]   run   help   quit
 ```
+
+In `mode kdf`, `len` is the OKM size in **bytes**, not hex characters, and the profile is fixed to the standard sponge; the KDF form has no profile row.
 
 ## Security notes
 
@@ -206,6 +235,7 @@ ls [folder]   run   help   quit
 - **Tree engine.** Uses its own 24-round permutation, which deviates from Keccak-f in the chi and iota layers. It is bijective and reaches full avalanche (covered by the test suite), but it is a project-defined primitive rather than a standard one. Treat tree roots as project-specific values.
 - **Spectral and fuzzy engines.** Both are intentionally lossy similarity fingerprints. The spectral engine is explicitly not collision resistant. Neither is suitable for integrity protection, signatures, commitments, password storage, or key derivation.
 - **Metadata engine.** The structural SHA-256 covers parsed fields, not raw bytes; it is a clustering aid, not a file-integrity check.
+- **CM-KDFv2.** A project-defined memory-hard construction, not Argon2, scrypt, PBKDF2, or a standardized KDF, and it has not had third-party cryptanalysis. Its sponge is the default engine's Keccak-f[1600] permutation with the standard profile and KDF-only domains; the surrounding lane schedule, `Phi` compression, and feedback output chain are specified in this repository. Use a fresh random salt per derivation, treat the OKM as secret key material, and prefer the full-screen UI for passphrases: command-line arguments are visible in process listings and shell history, and the line menu echoes typed input. The implementation wipes its lane memory and uses zeroizing buffers for the CLI's KDF inputs and OKM hex, but no userspace program can guarantee removal from OS buffers, crash dumps, or swap. For production password storage, use a reviewed password-hashing scheme.
 - **Input handling.** Files are read in bounded streaming buffers; symlinks and Windows reparse points are refused rather than followed; the PE/ELF parsers are bounds-checked and are not allowed to panic on malformed prefixes. Control and bidirectional-override characters in paths and extracted strings are escaped before being printed.
 - **Do not** use spectral or fuzzy values as keys, MACs, or secret comparisons.
 
@@ -216,13 +246,14 @@ cargo test --release
 cargo clippy --release
 ```
 
-The suite contains 116 tests. Highlights:
+The suite contains 124 tests. Highlights:
 
 - Keccak-f permutation and padded-stream known-answer tests against independent Python reference implementations, including cross-profile and cross-domain separation.
 - Streaming absorption equals one-shot hashing; XOF squeezing is a true prefix stream; absorbing after squeezing is rejected.
 - Avalanche checks: every single-bit input flip reaches the 650..=950 band of the 1600-bit state after 24 rounds, and single-bit message flips change about half of the output bits for both profiles.
 - Differential/avalanche guards for the tree and spectral permutations.
 - NTT field-arithmetic identities, direct-DFT equivalence, linearity, and bijectivity on the Goldilocks field.
+- CM-KDFv2 known-answer vectors, parameter binding, output-length boundaries, input validation, and an independent single-lane reference schedule compared with the parallel implementation.
 - PE/ELF parser round-trips and hostile-prefix handling, CTPS signature invariants, thermometer-level mask validation, path sanitization, and CLI length validation.
 
 ## Repository layout
@@ -230,6 +261,7 @@ The suite contains 116 tests. Highlights:
 ```text
 Cargo.toml
 src/ith_ui.rs            full-screen console form (compiled into ith_hash only)
+src/ith_kdf.rs           CM-KDFv2 engine (compiled into ith_hash only)
 src/Bin/ith_hash.rs      default engine + merged-engine dispatch
 src/Bin/ith_tree.rs      Merkle tree engine
 src/Bin/ith_spectral.rs  spectral-entropy lattice engine
