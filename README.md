@@ -2,9 +2,18 @@
 
 > Current version: v4.5
 
-A single-crate, dependency-free rust hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus four additional engines that are reachable through flags on the same binary or as their own executables: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool, and a PE/ELF structural report.
+A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus four additional engines that are reachable through flags on the same binary or as their own executables: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool, and a PE/ELF structural report.
 
 > Scope note: only the default engine is a general-purpose cryptographic hash. `/spectral` and `/fuzzy` are similarity fingerprints and are intentionally not collision resistant. See [Security notes](#security-notes).
+
+## What's new
+
+- **One entry point, five engines.** `ith_hash` now dispatches `/tree`, `/spectral`, `/fuzzy`, and `/metadata` to the same code paths as the standalone executables. Exactly one engine flag may be supplied, and `/ui` takes precedence.
+- **Retired profile binaries.** The separate `ith_paranoid` and `ith_standard` executables are gone. Choose a profile on `ith_hash` with `/paranoid` (default) or `/standard`.
+- **Full-screen `/ui`.** The current console can host a file/folder/Merkle form with profile, output length, a 16-colour or custom accent picker, and a filesystem browser. Redirected consoles get the equivalent line menu.
+- **Harder diffusion checks.** Exhaustive single-bit sweeps now cover all 1600 state bits of the sponge and tree permutations and all 1024 state bits of the spectral permutation, with additional hash-level avalanche checks for both profiles. The spectral NTT uses the primitive 64th root of unity, `2^39`.
+- **Removed the DOSKEY installer.** `DOSKEY_installer.ps1` no longer ships; set up any command aliases directly if you still want them.
+- **Documentation rebuilt.** This README now matches the code: the default engine is documented as a genuine Keccak-f[1600] sponge with the real rate/capacity values, and the spectral, fuzzy, and tree designs are described for what they are.
 
 ## Engines
 
