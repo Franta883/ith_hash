@@ -1,18 +1,21 @@
 # ith_hash
 
-> Current version: v4.6.0
+> Version: v3.7.0
 
-A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus five additional engines: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool, a PE/ELF structural report, and CM-KDFv2, a parallel memory-hard key-derivation function. The first four also ship as standalone executables; CM-KDFv2 is reached through `/kdf` and the interactive UI.
+A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus six additional engines: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool with directory/manifest search, a PE/ELF structural report, a byte-statistics entropy report, and CM-KDFv2, a parallel memory-hard key-derivation function. The first five also ship as standalone executables; CM-KDFv2 is reached through `/kdf` and the interactive UI.
 
-> Scope note: only the default engine is a general-purpose cryptographic hash, and CM-KDFv2 is the only key-derivation construction. `/spectral` and `/fuzzy` are similarity fingerprints and are intentionally not collision resistant. See [Security notes](#security-notes).
+> Scope note: only the default engine is a general-purpose cryptographic hash, and CM-KDFv2 is the only key-derivation construction. `/spectral` and `/fuzzy` are similarity fingerprints and are intentionally not collision resistant; `/entropy` is a statistical description, not a hash or a cryptographic randomness test. See [Security notes](#security-notes).
 
 ## What's new
 
-- **One entry point, six engines.** `ith_hash` dispatches `/tree`, `/spectral`, `/fuzzy`, and `/metadata` to the same code paths as the standalone engines, and `/kdf` to CM-KDFv2. Exactly one engine flag may be supplied, and `/ui` takes precedence.
+- **One entry point, seven engines.** `ith_hash` dispatches `/tree`, `/spectral`, `/fuzzy`, `/metadata`, and `/entropy` to the same code paths as the standalone engines, and `/kdf` to CM-KDFv2. Exactly one engine flag may be supplied, and `/ui` takes precedence.
+- **Lightweight entropy report.** `/entropy` (or the `ith_entropy` binary) streams a file once and reports Shannon entropy in bits/byte, a complete 256-bin byte histogram, the Pearson chi-square statistic against a uniform distribution with its p-value, and a 0..100 randomness score. It is available as a full-screen UI mode and in the line menu.
+- **Fuzzy similarity hunting.** `/fuzzy /search <target_hash> <dir_or_manifest>` hashes every regular file in a directory tree (or reads one CTPS hash per manifest line) and ranks every result above 50% similarity. Directory scanning skips symlinks and special files and never follows links.
 - **CM-KDFv2.** `/kdf` adds a parallel memory-hard key-derivation function: 1024-byte blocks, p memory lanes, four slice barriers per pass, a 512-bit seed, and a feedback-hash output stage. Defaults are t=3, m=65536 blocks (64 MiB), p=4, and a 32-byte OKM.
-- **Full-screen `/ui`.** The current console can host file, folder, and Merkle forms with profile and output-length controls, plus a dedicated CM-KDFv2 form with its own cost parameters. The file modes share the 16-colour/custom accent picker and the filesystem browser; CM-KDFv2 uses the same colour picker. Redirected consoles get the equivalent line menu.
+- **Full-screen `/ui`.** The current console can host file, folder, Merkle, and entropy forms, plus a dedicated CM-KDFv2 form with its own cost parameters. The file modes share the 16-colour/custom accent picker and the filesystem browser; CM-KDFv2 uses the same colour picker. Redirected consoles get the equivalent line menu.
 - **Harder diffusion checks.** Exhaustive single-bit sweeps now cover all 1600 state bits of the sponge and tree permutations and all 1024 state bits of the spectral permutation, with additional hash-level avalanche checks for both profiles. The spectral NTT uses the primitive 64th root of unity, `2^39`.
-- **Documentation rebuilt.** This README now matches the code: the default engine is documented as a genuine Keccak-f[1600] sponge with the real rate/capacity values, and the spectral, fuzzy, tree, and CM-KDFv2 designs are described for what they are.
+- **Hardened command lines.** Every single-target engine takes exactly one positional path; extra arguments are rejected with a message showing the quoted form instead of being joined into a different filename. `--` ends flag parsing everywhere, quotes are no longer stripped from argument text, and `/fuzzy /compare` validates both hashes instead of reporting malformed input as a mismatch. See [Path arguments](#path-arguments).
+- **Documentation rebuilt.** This README now matches the code: the default engine is documented as a genuine Keccak-f[1600] sponge with the real rate/capacity values, and the spectral, fuzzy, tree, entropy, and CM-KDFv2 designs are described for what they are.
 
 ## Engines
 
@@ -21,8 +24,9 @@ A single-crate, dependency-free hashing toolkit for Windows consoles (it also bu
 | Sponge XOF (default) | _(none)_ / `ith_hash` | 64..1,048,576 hex chars (default 128 = 512 bits) | file hashing, directory manifests, Merkle roots, `/check` |
 | Merkle tree | `/tree` / `ith_tree` | 64 hex chars (256-bit root) | Merkle root over 1 MiB leaves, built in parallel |
 | Spectral lattice | `/spectral` / `ith_spectral` | 128 hex chars + 256 hex chars | similarity fingerprint (rigid root + fuzzy mask) |
-| CTPS fuzzy | `/fuzzy` / `ith_fuzzy` | up to 64-char signature segments | similarity signature and `/compare` |
+| CTPS fuzzy | `/fuzzy` / `ith_fuzzy` | up to 64-char signature segments | similarity signature, `/compare`, `/search` |
 | Metadata | `/metadata` / `ith_metadata` | text report + structural SHA-256 | PE/ELF structure summary |
+| Entropy | `/entropy` / `ith_entropy` | text report (no digest) | Shannon entropy, byte histogram, chi-square |
 | CM-KDFv2 | `/kdf` | `2ℓ` hex chars (default 64 = 32-byte OKM) | parallel memory-hard key derivation |
 
 ## Requirements
@@ -37,14 +41,15 @@ A single-crate, dependency-free hashing toolkit for Windows consoles (it also bu
 cargo build --release
 ```
 
-Five binaries are produced in `target\release\`:
+Six binaries are produced in `target\release\`:
 
 ```text
 ith_hash.exe       main entry point (default sponge engine + merged engines + /kdf)
 ith_tree.exe       standalone Merkle tree engine
 ith_spectral.exe   standalone spectral-entropy engine
 ith_metadata.exe   standalone PE/ELF report
-ith_fuzzy.exe      standalone CTPS fuzzy hash / compare
+ith_fuzzy.exe      standalone CTPS fuzzy hash / compare / search
+ith_entropy.exe    standalone Shannon entropy / histogram / chi-square report
 ```
 
 CM-KDFv2 is compiled into `ith_hash.exe`; there is no separate `ith_kdf.exe`.
@@ -78,6 +83,11 @@ ith_hash.exe /tree "C:\path\to\file.bin"
 ith_hash.exe /spectral "C:\path\to\file.bin"
 ith_hash.exe /fuzzy "C:\path\to\file.bin"
 ith_hash.exe /metadata "C:\path\to\app.exe"
+ith_hash.exe /entropy "C:\path\to\file.bin"
+
+# fuzzy similarity hunting: rank every file above 50% similarity
+ith_hash.exe /fuzzy /search "<target CTPS hash>" "C:\path\to\dir"
+ith_hash.exe /fuzzy /search "<target CTPS hash>" "C:\path\to\hashes.txt"
 
 # interactive form
 ith_hash.exe /ui "C:\path\to\dir"
@@ -109,6 +119,21 @@ Flags are matched case-insensitively and also accept `--flag` and `-flag` spelli
 - `/usemerkletree` requires `/folder`.
 - Exit status is `0` on success, `1` on usage/IO/verification failure, and `2` when more than one engine flag is supplied.
 
+### Path arguments
+
+```text
+ith_hash [flags] [--] <file_path> [output_length]
+ith_hash /tree [/boostc] [--] <file_path>
+ith_hash /spectral [--] <file_path>
+ith_hash /fuzzy [--] <file_path>
+ith_hash /entropy [--] <file_path>
+```
+
+- Each command takes **exactly one** target path, and a path is one argument. Quote it when it contains spaces: `ith_hash.exe "C:\my files\a.bin"`.
+- Passing several arguments to a single-target engine is an error (exit `1`). They are never concatenated into a new filename: `ith_tree g1.bin g2.bin` must not silently hash a file named `g1.bin g2.bin`. The error message prints the quoted form that was probably intended.
+- Arguments are used verbatim. Quotes are shell syntax and are not removed from the value, so a stray leading or trailing `"` makes the path invalid instead of being ignored.
+- `--` ends flag parsing. Everything after it is a path, which is how a file whose name starts with `/` or equals `/boostc` can be addressed.
+
 ### Profiles
 
 | Profile | Rate | Capacity | Block | Domain byte | Notes |
@@ -128,11 +153,34 @@ ith_hash.exe /check /len:64 "C:\path\to\file.bin" <64-hex-digest>
 - `/check` defaults strictly to the canonical 128-hex (512-bit) length. To verify any other length, pass the same `/len:<N>` that produced it.
 - The expected string must be ASCII hexadecimal and exactly the requested length.
 - The comparison is constant-time. On success it prints `[OK] Hash matches!`; on failure it prints `[FAIL]` with both digests and exits `1`.
-- `/check` recomputes the **default engine** output only. It cannot verify `/tree`, `/spectral`, `/fuzzy`, `/metadata`, or `/kdf` output.
+- `/check` recomputes the **default engine** output only. It cannot verify `/tree`, `/spectral`, `/fuzzy`, `/metadata`, `/entropy`, or `/kdf` output.
+
+### Directory digest semantics
+
+- A directory digest covers the entries' relative paths and names, the file contents, and each entry's metadata bits: POSIX `st_mode` (file type and permission bits), or Windows file attributes (`FILE_ATTRIBUTE_*`). Timestamps are not covered.
+- The directory's own path and name are **not** covered. The same tree copied to another location verifies identically, which is what makes the digest portable across checkout directories.
+- An attribute-only change does change the digest: on Windows, `attrib +H file` adds `FILE_ATTRIBUTE_HIDDEN` and produces a different root. A cross-platform comparison of the same tree is therefore not meaningful, because the recorded metadata differs (POSIX modes versus Windows attribute bits).
+- The flat manifest digest and the `/usemerkletree` root both use the same per-entry records, so these properties apply to both.
 
 ## Merged engines
 
-The engine flags may appear anywhere before `--` and are matched case-insensitively. They hand the rest of the arguments to the corresponding engine: the four standalone engines behave exactly like their own executable, and `/kdf` is built into `ith_hash`. Supply exactly one engine flag; supplying two is an error (exit `2`). `/ui` takes precedence over every engine flag. Arguments after `--` are positional, so a password or salt that starts with `/` can be passed there.
+The engine flags may appear anywhere before `--` and are matched case-insensitively. They hand the rest of the arguments to the corresponding engine: the five standalone engines behave exactly like their own executable, and `/kdf` is built into `ith_hash`. Supply exactly one engine flag; supplying two is an error (exit `2`). `/ui` takes precedence over every engine flag. Arguments after `--` are positional, so a password or salt that starts with `/` can be passed there.
+
+### `/entropy` - Shannon entropy and byte statistics
+
+```text
+ith_hash /entropy [--] <file_path>
+ith_entropy [--] <file_path>
+```
+
+- The file is streamed once in 64 KiB buffers. Nothing is retained except 256 `u64` counters, so memory use is constant.
+- **Shannon entropy** is reported in bits/byte (`0..8`) and as a percentage of the 8-bit maximum. English text and source code typically land near 4-5 bits/byte; compressed or encrypted data approaches 8.
+- **Chi-square** compares the 256-bin byte histogram with a uniform distribution: `χ² = Σ (count_i - n/256)² / (n/256)`, with 255 degrees of freedom. The report includes the reduced value `χ²/255`, Cramér's V effect size, and the upper-tail p-value. A high p-value means the histogram is consistent with uniform sampling; a p-value near zero means it is not. The p-value is sample-size sensitive: a tiny frequency deviation can be significant in a large file.
+- **Randomness score** is `100 · (H/8) · (1 − V)`, where `H` is Shannon entropy and `V = √(χ² / (255·n))` is Cramér's V effect size for histogram uniformity, clamped to `0..100`. A score of 100 means eight bits/byte and a perfectly uniform histogram. Using an effect size rather than raw χ² keeps the score from collapsing to zero for ordinary large files merely because a small deviation is statistically significant; the p-value remains the significance measure. Plain text/code commonly lands in the 30-50 range, ordinary executables can sit around 60, and compressed/encrypted or genuinely random data approaches 100. It is a quick histogram-shape indicator, not a cryptographic or sequence-randomness verdict.
+- The report prints a 16x16 heatmap of all 256 byte values plus the eight most frequent bytes with counts, percentages, and bars. An empty file is handled explicitly (`n/a` / `[empty]`).
+- The chi-square approximation is reported only when every bin has an expected count of at least five, i.e. at least **1,280 bytes**. Smaller samples still get entropy and the histogram, but the p-value and randomness score are shown as `n/a [small sample]` with an explanatory note instead of a misleading number.
+
+The full-screen UI exposes the same analysis as the **Entropy report** mode; its result screen shows an 8x32 compressed version of the histogram. Press `c` on that screen to copy a one-line summary.
 
 ### `/kdf` - CM-KDFv2
 
@@ -153,7 +201,8 @@ ith_hash /kdf [/t:<N>] [/m:<blocks>] [/p:<N>] [/len:<bytes>] [/raw] [--] <passwo
 ### `/tree` - parallel Merkle root
 
 ```text
-ith_hash /tree [/boostc] <file_path>
+ith_hash /tree [/boostc] [--] <file_path>
+ith_tree [/boostc] [--] <file_path>
 ```
 
 - Returns a 64-hex (256-bit) Merkle root over 1 MiB leaves. Leaves are hashed in parallel with up to 32 workers.
@@ -164,7 +213,8 @@ ith_hash /tree [/boostc] <file_path>
 ### `/spectral` - spectral-entropy lattice fingerprint
 
 ```text
-ith_hash /spectral <file_path>
+ith_hash /spectral [--] <file_path>
+ith_spectral [--] <file_path>
 ```
 
 Output:
@@ -183,13 +233,18 @@ Fuzzy Mask (128B): <256 hex chars>
 ### `/fuzzy` - CTPS similarity signature
 
 ```text
-ith_hash /fuzzy <file_path>
+ith_hash /fuzzy [--] <file_path>
+ith_fuzzy [--] <file_path>
 ith_hash /fuzzy /compare <hash_1> <hash_2>
+ith_hash /fuzzy /search <target_hash> <directory_or_manifest>
 ```
 
-- A signature is five colon-separated fields: `b:sig_b:sig_2b:entropy_b:entropy_2b`, for example `4:uSo3:K:2240:5`. Each signature segment is capped at 64 characters.
+- A signature is five colon-separated fields: `b:sig_b:sig_2b:entropy_b:entropy_2b`, for example `4:uSo3:K:2240:5`. Each signature and entropy segment is capped at 64 characters.
 - Chunk boundaries come from a gear-hash rolling window; each chunk contributes an FNV-folded base64 character and a 4-bit entropy nibble.
-- `/compare` normalizes a capped Levenshtein distance over the signatures and, when the two chunk scales match (or are exactly a factor of two apart), blends 80% signature similarity with 20% entropy similarity. It prints a percentage and `[MATCH]` above 50%, `[MISMATCH]` otherwise.
+- `/compare` takes exactly two hashes and validates both **before** scoring: `b` must be a power of two of at least 4, both signature segments must be 1-64 base64 characters, and the optional entropy segments must be at most 64 hex characters. Malformed input exits `1` with the offending argument named; it is never reported as `0.00% [MISMATCH]`. Scoring then normalizes a capped Levenshtein distance over the signatures and, when the two chunk scales match (or are exactly a factor of two apart), blends 80% signature similarity with 20% entropy similarity. It prints a percentage and `[MATCH]` above 50%, `[MISMATCH]` otherwise.
+- `/search` ranks every candidate strictly above 50% similarity, highest first. A directory source is scanned recursively; only regular files are hashed, symlinks and special files are skipped, the root itself may not be a symlink, and traversal stops at depth 64. Each match prints its score, path (or manifest label), and the opaque CTPS hash. Ties are resolved by label and hash, so output is deterministic.
+- A manifest source is a UTF-8 text file with one CTPS hash per line. A line may contain only the hash, `hash [path or label]`, or `[path or label] hash`; blank lines and lines starting with `#` are ignored. Labels may contain spaces and are printed as-is (terminal control characters are escaped). Malformed lines are counted and skipped; the command fails if the target or manifest structure is invalid. Manifests are capped at 64 MiB and lines at 1 MiB.
+- Directory scanning is I/O-bound and intentionally simple: there is no size cap per file and no progress display. It is a hunting aid, not an index.
 - Similarity only; this is not a content hash.
 
 ### `/metadata` - PE/ELF structural report
@@ -207,19 +262,19 @@ ith_hash /metadata <binary_path>
 ith_hash /ui [optional-path]
 ```
 
-`/ui` turns the current console into a selectable form: mode (file, folder, folder Merkle, CM-KDFv2), profile when applicable, output length (blank = automatic 128 hex), and accent colour. In CM-KDFv2 mode the form takes password, salt, optional context, passes, memory blocks, lanes, and OKM bytes; the passphrase is masked. Nothing is launched in a second window and no child process is spawned; the previous prompt state is restored on exit.
+`/ui` turns the current console into a selectable form: mode (file, folder, folder Merkle, entropy report, CM-KDFv2), profile when applicable, output length (blank = automatic 128 hex), and accent colour. Entropy mode uses the same path browser but hides the profile and length rows. In CM-KDFv2 mode the form takes password, salt, optional context, passes, memory blocks, lanes, and OKM bytes; the passphrase is masked. Nothing is launched in a second window and no child process is spawned; the previous prompt state is restored on exit.
 
 - **Browse files** walks the drives, the home directory, and the current directory; `.` toggles hidden entries, `/` filters the list, `g` goes to a typed path, `Backspace` goes up, and `s` selects the current folder.
 - `Ctrl+V` pastes into path fields.
 - Accent colours: the 16 classic console colour names, `#RRGGBB` / `RRGGBB`, or `rgb(r,g,b)` / `r,g,b`. Very dark choices are lightened for readability.
 - Keys: `Up`/`Down` move, `Left`/`Right` change a value, `Enter` opens/activates, `Tab`/`Shift+Tab` cycle fields, `Esc` goes back or cancels, `q` quits. Mouse clicks and scrolling work too.
-- On the result screen: `c` copies, `r` runs again, `Esc` returns to the form, `q` quits. KDF results also show the `t`, `m`, and `p` values used.
+- On the result screen: `c` copies the digest, or a one-line entropy summary for an entropy report; `r` runs again, `Esc` returns to the form, `q` quits. KDF results also show the `t`, `m`, and `p` values used. Entropy results show entropy, chi-square with p-value, the randomness score and verdict, and a compressed byte histogram.
 - The line menu does not hide the passphrase typed at `pass`; use the full-screen form for shoulder-surfing-sensitive input.
 
 The full-screen form needs a real console on both stdin and stdout. With redirected streams or no VT support, the same settings are offered as a plain line menu instead:
 
 ```text
-mode <file|folder|merkle|kdf>   profile <paranoid|standard>
+mode <file|folder|merkle|entropy|kdf>   profile <paranoid|standard>
 path <target>                   len <n|auto>
 color <name|#rrggbb|rgb(r,g,b)>
 KDF: pass <text>   salt <text>   context <text>
@@ -227,26 +282,27 @@ KDF: pass <text>   salt <text>   context <text>
 ls [folder]   run   help   quit
 ```
 
-In `mode kdf`, `len` is the OKM size in **bytes**, not hex characters, and the profile is fixed to the standard sponge; the KDF form has no profile row.
+In `mode entropy`, `profile` and `len` are ignored and `run` analyzes the single file at `path`. In `mode kdf`, `len` is the OKM size in **bytes**, not hex characters, and the profile is fixed to the standard sponge; the KDF form has no profile row.
 
 ## Security notes
 
 - **Default engine.** A genuine Keccak-f[1600] sponge: 24 rounds of standard theta/rho/pi/chi/iota, 1600-bit state, pad10*1 framing, and domain-separated object types (file data, directory root, and Merkle node variants). The permutation and sponge are checked against an independent reference implementation. The XOF is a prefix stream: squeezing more output never changes an earlier prefix. The construction is not NIST SHA-3 compatible: rates, domains, and padding parameters differ.
 - **Tree engine.** Uses its own 24-round permutation, which deviates from Keccak-f in the chi and iota layers. It is bijective and reaches full avalanche (covered by the test suite), but it is a project-defined primitive rather than a standard one. Treat tree roots as project-specific values.
 - **Spectral and fuzzy engines.** Both are intentionally lossy similarity fingerprints. The spectral engine is explicitly not collision resistant. Neither is suitable for integrity protection, signatures, commitments, password storage, or key derivation.
+- **Entropy engine.** `/entropy` is a descriptive byte-frequency report, not a cryptographic randomness test. It measures Shannon entropy, a 256-bin chi-square statistic, and a heuristic histogram-shape score; it does not test for predictability, compression, or structural patterns across byte positions, and an adversary can shape a file to produce any desired score. The score is suppressed for inputs below 1,280 bytes because the chi-square approximation is unreliable there. Do not use it to certify keys, cryptographic outputs, or password strength.
 - **Metadata engine.** The structural SHA-256 covers parsed fields, not raw bytes; it is a clustering aid, not a file-integrity check.
 - **CM-KDFv2.** A project-defined memory-hard construction, not Argon2, scrypt, PBKDF2, or a standardized KDF, and it has not had third-party cryptanalysis. Its sponge is the default engine's Keccak-f[1600] permutation with the standard profile and KDF-only domains; the surrounding lane schedule, `Phi` compression, and feedback output chain are specified in this repository. Use a fresh random salt per derivation, treat the OKM as secret key material, and prefer the full-screen UI for passphrases: command-line arguments are visible in process listings and shell history, and the line menu echoes typed input. The implementation wipes its lane memory and uses zeroizing buffers for the CLI's KDF inputs and OKM hex, but no userspace program can guarantee removal from OS buffers, crash dumps, or swap. For production password storage, use a reviewed password-hashing scheme.
-- **Input handling.** Files are read in bounded streaming buffers; symlinks and Windows reparse points are refused rather than followed; the PE/ELF parsers are bounds-checked and are not allowed to panic on malformed prefixes. Control and bidirectional-override characters in paths and extracted strings are escaped before being printed.
+- **Input handling.** Files are read in bounded streaming buffers; symlinks and Windows reparse points are refused rather than followed; the PE/ELF parsers are bounds-checked and are not allowed to panic on malformed prefixes. Control and bidirectional-override characters in paths and extracted strings are escaped before being printed. Every single-target engine accepts exactly one positional path and rejects extras instead of joining them, so `ith_tree a b` cannot silently hash a file called `a b`; argument text is used verbatim (quotes are not stripped) and `--` ends flag parsing.
 - **Do not** use spectral or fuzzy values as keys, MACs, or secret comparisons.
 
 ## Tests
 
 ```powershell
-cargo test --release
-cargo clippy --release
+cargo test
+cargo clippy
 ```
 
-The suite contains 124 tests. Highlights:
+The test suite contains 164 tests across the six test binaries. Highlights:
 
 - Keccak-f permutation and padded-stream known-answer tests against independent Python reference implementations, including cross-profile and cross-domain separation.
 - Streaming absorption equals one-shot hashing; XOF squeezing is a true prefix stream; absorbing after squeezing is rejected.
@@ -254,7 +310,8 @@ The suite contains 124 tests. Highlights:
 - Differential/avalanche guards for the tree and spectral permutations.
 - NTT field-arithmetic identities, direct-DFT equivalence, linearity, and bijectivity on the Goldilocks field.
 - CM-KDFv2 known-answer vectors, parameter binding, output-length boundaries, input validation, and an independent single-lane reference schedule compared with the parallel implementation.
-- PE/ELF parser round-trips and hostile-prefix handling, CTPS signature invariants, thermometer-level mask validation, path sanitization, and CLI length validation.
+- CLI argument handling: one positional path per target with extra arguments rejected, `--` honoured, quotes left intact, and `/fuzzy /compare` rejecting malformed, empty, or oversized signature segments.
+- PE/ELF parser round-trips and hostile-prefix handling, CTPS signature invariants, fuzzy directory/manifest search ranking and threshold filtering, entropy/chi-square identities, sample-size-normalized effect scoring, small-sample handling, thermometer-level mask validation, path sanitization, and CLI length validation.
 
 ## Repository layout
 
@@ -265,9 +322,11 @@ src/ith_kdf.rs           CM-KDFv2 engine (compiled into ith_hash only)
 src/Bin/ith_hash.rs      default engine + merged-engine dispatch
 src/Bin/ith_tree.rs      Merkle tree engine
 src/Bin/ith_spectral.rs  spectral-entropy lattice engine
-src/Bin/ith_fuzzy.rs     CTPS fuzzy hashing engine
+src/Bin/ith_fuzzy.rs     CTPS fuzzy hashing engine (+ /compare, /search)
+src/Bin/ith_entropy.rs   Shannon entropy / histogram / chi-square engine
 src/Bin/ith_metadata.rs  PE/ELF structural report
-AUDIT_REPORT.md          security/performance audit notes
+analysis/stage1/         reference models and the CLI regression harness (verify_fixes.py)
+src/Bin/AUDIT_REPORT.md   security/performance audit notes
 ```
 
 ## License
