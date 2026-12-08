@@ -1095,17 +1095,25 @@ enum HashMode {
     File,
     Folder,
     Merkle,
+    Entropy,
     Kdf,
 }
 
 impl HashMode {
-    const ALL: [HashMode; 4] = [HashMode::File, HashMode::Folder, HashMode::Merkle, HashMode::Kdf];
+    const ALL: [HashMode; 5] = [
+        HashMode::File,
+        HashMode::Folder,
+        HashMode::Merkle,
+        HashMode::Entropy,
+        HashMode::Kdf,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             HashMode::File => "File",
             HashMode::Folder => "Folder manifest",
             HashMode::Merkle => "Folder Merkle root",
+            HashMode::Entropy => "Entropy report",
             HashMode::Kdf => "CM-KDFv2",
         }
     }
@@ -1241,6 +1249,7 @@ struct Outcome {
     elapsed: Duration,
     path: PathBuf,
     kdf: Option<super::kdf::KdfParams>,
+    entropy: Option<super::entropy::EntropyReport>,
 }
 
 // -- Filesystem browser -------------------------------------------------------
@@ -1764,18 +1773,28 @@ const KDF_FORM_ROWS: [FormRow; 12] = [
     FormRow::Quit,
 ];
 
+const ENTROPY_FORM_ROWS: [FormRow; 7] = [
+    FormRow::Mode,
+    FormRow::Path,
+    FormRow::Color,
+    FormRow::Browse,
+    FormRow::Run,
+    FormRow::Reset,
+    FormRow::Quit,
+];
+
 fn form_rows(mode: HashMode) -> &'static [FormRow] {
-    if mode == HashMode::Kdf {
-        &KDF_FORM_ROWS
-    } else {
-        &FILE_FORM_ROWS
+    match mode {
+        HashMode::Kdf => &KDF_FORM_ROWS,
+        HashMode::Entropy => &ENTROPY_FORM_ROWS,
+        _ => &FILE_FORM_ROWS,
     }
 }
 
 impl FormRow {
     fn label(self) -> &'static str {
         match self {
-            FormRow::Mode => "Hash mode",
+            FormRow::Mode => "Mode",
             FormRow::Profile => "Profile",
             FormRow::Path => "Target path",
             FormRow::Length => "Output length",
@@ -2269,9 +2288,16 @@ impl App {
     }
 
     fn run_hash_now(&mut self) {
-        if self.settings.mode == HashMode::Kdf {
-            self.run_kdf_now();
-            return;
+        match self.settings.mode {
+            HashMode::Kdf => {
+                self.run_kdf_now();
+                return;
+            }
+            HashMode::Entropy => {
+                self.run_entropy_now();
+                return;
+            }
+            _ => {}
         }
         let Some(path) = self.settings.path.clone() else {
             self.status(StatusKind::Warn, "choose a target path first (Browse files)");
@@ -2289,7 +2315,7 @@ impl App {
                     StatusKind::Error,
                     format!(
                         "cannot read '{}': {}",
-                        path.display(),
+                        sanitize_display(&path.display().to_string()),
                         sanitize_display(&err.to_string())
                     ),
                 );
@@ -2329,6 +2355,7 @@ impl App {
             )
             .map(|(digest, stats)| (digest, None, Some(DirSummary::from_stats(&stats)))),
             HashMode::Kdf => unreachable!("KDF is handled before path validation"),
+            HashMode::Entropy => unreachable!("entropy is handled before path validation"),
         };
         let elapsed = started.elapsed();
         match result {
@@ -2343,6 +2370,7 @@ impl App {
                     elapsed,
                     path,
                     kdf: None,
+                    entropy: None,
                 });
                 self.screen = Screen::Result;
                 self.status = None;
@@ -2351,6 +2379,63 @@ impl App {
                 self.status(
                     StatusKind::Error,
                     format!("hash failed: {}", sanitize_display(&err.to_string())),
+                );
+            }
+        }
+    }
+
+    fn run_entropy_now(&mut self) {
+        let Some(path) = self.settings.path.clone() else {
+            self.status(StatusKind::Warn, "choose a file first (Browse files)");
+            return;
+        };
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                self.status(
+                    StatusKind::Error,
+                    "entropy mode analyzes a single file; choose a file target",
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.status(
+                    StatusKind::Error,
+                    format!(
+                        "cannot read '{}': {}",
+                        sanitize_display(&path.display().to_string()),
+                        sanitize_display(&err.to_string())
+                    ),
+                );
+                return;
+            }
+        }
+
+        let started = Instant::now();
+        match super::entropy::analyze_file(&path) {
+            Ok(report) => {
+                self.outcome = Some(Outcome {
+                    mode: HashMode::Entropy,
+                    profile: Profile::Standard,
+                    hex_len: 0,
+                    digest: ZeroizingString::new(String::new()),
+                    bytes: Some(report.bytes),
+                    summary: None,
+                    elapsed: started.elapsed(),
+                    path,
+                    kdf: None,
+                    entropy: Some(report),
+                });
+                self.screen = Screen::Result;
+                self.status = None;
+            }
+            Err(err) => {
+                self.status(
+                    StatusKind::Error,
+                    format!(
+                        "entropy analysis failed: {}",
+                        sanitize_display(&err.to_string())
+                    ),
                 );
             }
         }
@@ -2382,6 +2467,7 @@ impl App {
                     elapsed: started.elapsed(),
                     path: PathBuf::from("CM-KDFv2"),
                     kdf: Some(params),
+                    entropy: None,
                 });
                 self.screen = Screen::Result;
                 self.status = None;
@@ -2538,10 +2624,16 @@ fn render_form(app: &mut App, width: usize, height: usize, hits: &mut Vec<Hit>) 
             Style::fg(theme.muted),
         ));
         lines.push(Line::from_text(
-            if app.settings.mode == HashMode::Kdf {
-                "The passphrase is never displayed. Enter edits a value; CM-KDFv2 runs entirely in memory."
-            } else {
-                "Ctrl+V pastes into a path. Output length is optional; blank means the 128-hex default."
+            match app.settings.mode {
+                HashMode::Kdf => {
+                    "The passphrase is never displayed. Enter edits a value; CM-KDFv2 runs entirely in memory."
+                }
+                HashMode::Entropy => {
+                    "Entropy mode streams one file: Shannon entropy, a 256-bin histogram, and chi-square."
+                }
+                _ => {
+                    "Ctrl+V pastes into a path. Output length is optional; blank means the 128-hex default."
+                }
             },
             Style::fg(theme.muted),
         ));
@@ -2828,7 +2920,187 @@ fn render_length(app: &mut App, width: usize, height: usize, hits: &mut Vec<Hit>
     lines
 }
 
+fn render_entropy_result(app: &App, width: usize, height: usize) -> Vec<Line> {
+    let theme = &app.theme;
+    let mut lines: Vec<Line> = Vec::with_capacity(height);
+    lines.push(
+        Line::new()
+            .push(" Entropy ", Style::fg(theme.accent_fg).on(theme.accent).bold())
+            .push("  raw byte statistics (no hash is computed)", Style::fg(theme.muted)),
+    );
+    lines.push(Line::from_text("", Style::NONE));
+
+    let Some(outcome) = &app.outcome else {
+        lines.push(Line::from_text("no result yet", Style::fg(theme.muted)));
+        return lines;
+    };
+    let Some(report) = &outcome.entropy else {
+        lines.push(Line::from_text("no entropy report", Style::fg(theme.muted)));
+        return lines;
+    };
+
+    let field = |lines: &mut Vec<Line>, label: &str, value: String, style: Style| {
+        let mut line = Line::new();
+        line.push(format!("{label:<12}"), Style::fg(theme.muted));
+        line.push(elide_left(&value, width.saturating_sub(14).max(1)), style);
+        lines.push(line);
+    };
+
+    field(
+        &mut lines,
+        "target",
+        sanitize_display(&outcome.path.display().to_string()),
+        Style::fg(theme.text),
+    );
+    field(
+        &mut lines,
+        "size",
+        format!(
+            "{} ({} bytes, {} distinct values)",
+            format_size(report.bytes),
+            super::entropy::format_count(report.bytes),
+            report.distinct_bytes
+        ),
+        Style::fg(theme.text),
+    );
+    field(
+        &mut lines,
+        "entropy",
+        format!(
+            "{:.4} bits/byte ({:.2}% of the 8-bit maximum)",
+            report.entropy,
+            report.normalized_entropy * 100.0
+        ),
+        Style::fg(theme.text),
+    );
+
+    if report.bytes == 0 {
+        field(
+            &mut lines,
+            "chi-square",
+            "n/a (empty input)".to_string(),
+            Style::fg(theme.muted),
+        );
+        field(
+            &mut lines,
+            "randomness",
+            "0.0/100 [empty]".to_string(),
+            Style::fg(theme.muted),
+        );
+    } else {
+        let p_value = if report.chi_square_reliable() {
+            report
+                .p_value
+                .map(super::entropy::format_p_value)
+                .unwrap_or_else(|| "n/a".to_string())
+        } else {
+            "n/a (small sample)".to_string()
+        };
+        field(
+            &mut lines,
+            "chi-square",
+            format!(
+                "{:.2} (df=255, reduced {:.3}, p {})",
+                report.chi_square, report.reduced_chi_square, p_value
+            ),
+            Style::fg(theme.text),
+        );
+        if report.chi_square_reliable() {
+            let score_style = match report.verdict() {
+                "random-like" => Style::fg(theme.ok).bold(),
+                "structured" => Style::fg(theme.warn),
+                _ => Style::fg(theme.text),
+            };
+            field(
+                &mut lines,
+                "randomness",
+                format!(
+                    "{:.1}/100 [{}] (entropy x uniformity; V {:.3})",
+                    report.randomness_score,
+                    report.verdict(),
+                    report.chi_square_effect_size
+                ),
+                score_style,
+            );
+        } else {
+            field(
+                &mut lines,
+                "randomness",
+                "n/a [small sample]".to_string(),
+                Style::fg(theme.warn),
+            );
+            field(
+                &mut lines,
+                "note",
+                format!(
+                    "chi-square needs at least {} bytes (5 expected per bin); only {} present",
+                    super::entropy::format_count(super::entropy::CHI_SQUARE_MIN_SAMPLE),
+                    super::entropy::format_count(report.bytes)
+                ),
+                Style::fg(theme.warn),
+            );
+        }
+    }
+
+    lines.push(Line::from_text("", Style::NONE));
+    if report.bytes == 0 {
+        lines.push(Line::from_text(
+            "byte histogram: empty input",
+            Style::fg(theme.muted),
+        ));
+    } else {
+        lines.push(Line::from_text(
+            format!(
+                "byte histogram: 8 rows x 32 columns, row 0 = 0x00-0x1F, scale to peak {}",
+                super::entropy::format_count(report.peak_count())
+            ),
+            Style::fg(theme.muted),
+        ));
+        let peak = report.peak_count();
+        for row in 0..8usize {
+            let first = row * 32;
+            let last = first + 31;
+            let mut line = Line::new();
+            line.push(format!("0x{first:02X}-{last:02X}  "), Style::fg(theme.muted));
+            for column in 0..32usize {
+                let count = report.counts[first + column];
+                let style = if count == 0 {
+                    Style::fg(theme.muted)
+                } else if count.saturating_mul(2) >= peak {
+                    Style::fg(theme.accent).bold()
+                } else {
+                    Style::fg(theme.text)
+                };
+                line.push(
+                    format!("{} ", super::entropy::heat_char(count, peak)),
+                    style,
+                );
+            }
+            lines.push(line);
+        }
+    }
+
+    while lines.len() + 2 < height {
+        lines.push(Line::new());
+    }
+    push_status(&mut lines, app, width);
+    if height > 12 {
+        lines.push(Line::from_text(
+            "c copy summary   r run again   Esc back to the form   q quit",
+            Style::fg(theme.muted),
+        ));
+    }
+    lines
+}
+
 fn render_result(app: &mut App, width: usize, height: usize) -> Vec<Line> {
+    if app
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.entropy.is_some())
+    {
+        return render_entropy_result(app, width, height);
+    }
     let theme = &app.theme;
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     lines.push(
@@ -3154,7 +3426,11 @@ impl App {
                     let mode = self.settings.mode.cycle(1);
                     self.set_mode(mode);
                 }
-                'p' if self.settings.mode != HashMode::Kdf => {
+                'p' if !matches!(
+                    self.settings.mode,
+                    HashMode::Kdf | HashMode::Entropy
+                ) =>
+                {
                     self.activate_form(FormRow::Profile)
                 }
                 'b' if self.settings.mode != HashMode::Kdf => self.open_browser(),
@@ -3162,6 +3438,7 @@ impl App {
                 'l' if self.settings.mode == HashMode::Kdf => {
                     self.open_input(InputKind::KdfLength)
                 }
+                'l' if self.settings.mode == HashMode::Entropy => {}
                 'l' => self.open_length_picker(),
                 'r' => self.run_hash_now(),
                 's' => self.settings.path = None,
@@ -3263,11 +3540,26 @@ impl App {
             Key::Char('q') | Key::Char('Q') => self.quit = true,
             Key::Char('r') | Key::Char('R') => self.run_hash_now(),
             Key::Char('c') | Key::Char('C') => {
-                let digest = self.outcome.as_ref().map(|o| o.digest.clone());
-                match digest {
-                    Some(digest) if copy_text(&digest) => {
-                        self.status(StatusKind::Ok, "digest copied to the clipboard")
-                    }
+                let entropy_summary = self
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.entropy.as_ref())
+                    .map(|report| report.clipboard_summary());
+                let copied_entropy = entropy_summary.is_some();
+                let payload = entropy_summary.or_else(|| {
+                    self.outcome
+                        .as_ref()
+                        .map(|outcome| outcome.digest.as_str().to_string())
+                });
+                match payload {
+                    Some(text) if copy_text(&text) => self.status(
+                        StatusKind::Ok,
+                        if copied_entropy {
+                            "entropy summary copied to the clipboard"
+                        } else {
+                            "digest copied to the clipboard"
+                        },
+                    ),
                     Some(_) => self.status(StatusKind::Warn, "could not open the clipboard"),
                     None => {}
                 }
@@ -3509,6 +3801,7 @@ mod tests {
             elapsed: Duration::from_millis(12),
             path: PathBuf::from("C:\\temp"),
             kdf: None,
+            entropy: None,
         });
         app.screen = Screen::Result;
         let (lines, _) = app.view(80, 60);
@@ -3518,6 +3811,92 @@ mod tests {
         assert!(joined.contains("1024 hex"), "length field missing: {joined}");
 
         assert!(joined.contains("Paranoid"));
+    }
+
+    #[test]
+    fn entropy_mode_analyzes_a_file_and_renders_histogram() {
+        let mut app = App::new(None, false);
+        assert!(HashMode::ALL.contains(&HashMode::Entropy));
+        let rows = form_rows(HashMode::Entropy);
+        assert!(rows.contains(&FormRow::Path));
+        assert!(rows.contains(&FormRow::Run));
+        assert!(!rows.contains(&FormRow::Profile));
+        assert!(!rows.contains(&FormRow::Length));
+
+        app.set_mode(HashMode::Entropy);
+        app.settings.path = Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("ith_ui.rs"),
+        );
+        app.run_hash_now();
+        assert_eq!(app.screen, Screen::Result);
+        let report = app
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.entropy.as_ref())
+            .expect("entropy report");
+        assert!(report.bytes > 0);
+        assert_eq!(report.counts.iter().sum::<u64>(), report.bytes);
+        assert!(report.entropy > 0.0);
+
+        let (lines, _) = app.view(100, 40);
+        let joined = lines
+            .iter()
+            .map(|line| line.plain())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Entropy"), "{joined}");
+        assert!(joined.contains("bits/byte"), "{joined}");
+        assert!(joined.contains("chi-square"), "{joined}");
+        assert!(joined.contains("byte histogram"), "{joined}");
+        assert!(joined.contains("0x00-1F"), "{joined}");
+        assert!(joined.contains("ith_ui.rs"), "{joined}");
+    }
+
+    #[test]
+    fn entropy_small_sample_hides_the_chi_square_score() {
+        let mut counts = [0u64; 256];
+        counts[usize::from(b'a')] = 1;
+        counts[usize::from(b'b')] = 1;
+        counts[usize::from(b'c')] = 1;
+        let report = crate::entropy::EntropyReport {
+            bytes: 3,
+            counts,
+            entropy: 1.585,
+            normalized_entropy: 0.198_125,
+            chi_square: 253.0,
+            reduced_chi_square: 253.0 / 255.0,
+            p_value: Some(0.25),
+            chi_square_effect_size: 0.575,
+            randomness_score: 8.4,
+            distinct_bytes: 3,
+        };
+        let mut app = App::new(None, false);
+        app.outcome = Some(Outcome {
+            mode: HashMode::Entropy,
+            profile: Profile::Standard,
+            hex_len: 0,
+            digest: ZeroizingString::new(String::new()),
+            bytes: Some(3),
+            summary: None,
+            elapsed: Duration::ZERO,
+            path: PathBuf::from("tiny.bin"),
+            kdf: None,
+            entropy: Some(report),
+        });
+        app.screen = Screen::Result;
+
+        let (lines, _) = app.view(100, 40);
+        let joined = lines
+            .iter()
+            .map(|line| line.plain())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("n/a [small sample]"), "{joined}");
+        assert!(joined.contains("needs at least 1,280 bytes"), "{joined}");
+        assert!(joined.contains("p n/a (small sample)"), "{joined}");
+        assert!(!joined.contains("99.2/100"), "{joined}");
     }
 }
 
@@ -3547,6 +3926,8 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
         writeln!(out, "mode     : \"{}\"", settings.mode.label())?;
         if settings.mode == HashMode::Kdf {
             writeln!(out, "profile  : standard (fixed KDF-H)")?;
+        } else if settings.mode == HashMode::Entropy {
+            writeln!(out, "profile  : (not used by entropy mode)")?;
         } else {
             writeln!(out, "profile  : \"{}\"", settings.profile_label())?;
         }
@@ -3572,7 +3953,11 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "(none)".to_string())
             )?;
-            writeln!(out, "length   : \"{}\"", length_label(settings.hex_len))?;
+            if settings.mode == HashMode::Entropy {
+                writeln!(out, "metrics  : Shannon entropy, byte histogram, chi-square")?;
+            } else {
+                writeln!(out, "length   : \"{}\"", length_label(settings.hex_len))?;
+            }
         }
         writeln!(
             out,
@@ -3590,7 +3975,7 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
         match name.as_str() {
             "" => {}
             "help" | "?" => {
-                writeln!(out, "mode <file|folder|merkle|kdf>  profile <paranoid|standard>")?;
+                writeln!(out, "mode <file|folder|merkle|entropy|kdf>  profile <paranoid|standard>")?;
                 writeln!(out, "path <target>               len <n|auto>")?;
                 writeln!(out, "KDF: pass <text>  salt <text>  context <text>")?;
                 writeln!(out, "     t <passes>  m <blocks>  p <lanes>  len <bytes>")?;
@@ -3602,13 +3987,20 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
                 "file" => settings.mode = HashMode::File,
                 "folder" => settings.mode = HashMode::Folder,
                 "merkle" => settings.mode = HashMode::Merkle,
+                "entropy" => settings.mode = HashMode::Entropy,
                 "kdf" => settings.mode = HashMode::Kdf,
-                _ => writeln!(out, "mode expects file, folder, merkle, or kdf")?,
+                _ => writeln!(out, "mode expects file, folder, merkle, entropy, or kdf")?,
             },
-            "profile" => match Profile::from_str(&argument) {
-                Ok(profile) => settings.profile = profile,
-                Err(err) => writeln!(out, "{}", sanitize_display(&err))?,
-            },
+            "profile" => {
+                if settings.mode == HashMode::Entropy {
+                    writeln!(out, "profile is not used by entropy mode")?;
+                } else {
+                    match Profile::from_str(&argument) {
+                        Ok(profile) => settings.profile = profile,
+                        Err(err) => writeln!(out, "{}", sanitize_display(&err))?,
+                    }
+                }
+            }
             "path" => {
                 if argument.is_empty() {
                     settings.path = None;
@@ -3625,7 +4017,9 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
                 }
             }
             "len" | "length" => {
-                if settings.mode == HashMode::Kdf {
+                if settings.mode == HashMode::Entropy {
+                    writeln!(out, "length is not used by entropy mode")?;
+                } else if settings.mode == HashMode::Kdf {
                     match argument.parse::<usize>() {
                         Ok(value) if value >= 1 && value <= super::kdf::MAX_OUT_BYTES => {
                             settings.kdf_out_bytes = value;
@@ -3743,6 +4137,29 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
                     }
                     continue;
                 }
+                if settings.mode == HashMode::Entropy {
+                    let Some(path) = settings.path.clone() else {
+                        writeln!(out, "set a file path first (path <target>)")?;
+                        continue;
+                    };
+                    if fs::metadata(&path).map(|meta| meta.is_dir()).unwrap_or(false) {
+                        writeln!(out, "entropy mode needs a file, not a folder")?;
+                        continue;
+                    }
+                    let started = Instant::now();
+                    match super::entropy::analyze_file(&path) {
+                        Ok(report) => {
+                            super::entropy::write_report(&mut out, &path, &report)?;
+                            writeln!(out, "elapsed  : {:.2?}", started.elapsed())?;
+                        }
+                        Err(err) => writeln!(
+                            out,
+                            "entropy failed: {}",
+                            sanitize_display(&err.to_string())
+                        )?,
+                    }
+                    continue;
+                }
                 let Some(path) = settings.path.clone() else {
                     writeln!(out, "set a path first (path <target>)")?;
                     continue;
@@ -3774,6 +4191,7 @@ fn run_line_mode(mut settings: Settings) -> io::Result<()> {
                         (digest, None, Some(DirSummary::from_stats(&stats)))
                     }),
                     (HashMode::Kdf, _) => unreachable!("KDF handled above"),
+                    (HashMode::Entropy, _) => unreachable!("entropy handled above"),
                 };
                 match result {
                     Ok((digest, bytes, summary)) => {
