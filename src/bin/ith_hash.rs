@@ -14,10 +14,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
 
-// ── Merged engines (/fuzzy, /metadata, /spectral, /tree) ───────────────────
+// ── Merged engines (/entropy, /fuzzy, /metadata, /spectral, /tree) ──────────
 // The standalone binaries' own sources, compiled a second time as modules: each one
 // exposes `run_mode` and keeps its `fn main` for the standalone build, so both entry
 // points share a single implementation and cannot drift apart.
+#[path = "ith_entropy.rs"]
+mod entropy;
 #[path = "ith_fuzzy.rs"]
 mod fuzzy;
 #[path = "ith_metadata.rs"]
@@ -1740,7 +1742,8 @@ fn print_usage() {
     println!("  ith_hash /ui [path] : full-screen terminal form (no window; keys or mouse)");
     println!();
     println!("Merged engines (same code as the standalone binaries):");
-    println!("  ith_hash /fuzzy    [args] : CTPS fuzzy hash");
+    println!("  ith_hash /entropy  <file> : Shannon entropy, byte histogram, chi-square");
+    println!("  ith_hash /fuzzy    [args] : CTPS fuzzy hash, /compare, /search");
     println!("  ith_hash /kdf      [args] : CM-KDFv2 memory-hard key derivation");
     println!("  ith_hash /metadata <binary> : PE/ELF structure report");
     println!("  ith_hash /spectral [args] : spectral-entropy lattice hash");
@@ -1798,7 +1801,7 @@ fn verify_or_print(computed: &str, check_mode: bool, expected_hash: Option<Zeroi
 }
 
 /// Engines merged into this binary.
-const MODE_FLAGS: [&str; 5] = ["/fuzzy", "/kdf", "/metadata", "/spectral", "/tree"];
+const MODE_FLAGS: [&str; 6] = ["/entropy", "/fuzzy", "/kdf", "/metadata", "/spectral", "/tree"];
 
 /// Position of the first engine flag before any `--`, matched case-insensitively.
 ///
@@ -1844,7 +1847,7 @@ fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
 
     if let Some(second) = mode_flag_index(&sub) {
         eprintln!(
-            "error: conflicting engines '{}' and '{}'; pass exactly one of /fuzzy, /kdf, /metadata, /spectral, /tree",
+            "error: conflicting engines '{}' and '{}'; pass exactly one of /entropy, /fuzzy, /kdf, /metadata, /spectral, /tree",
             flag,
             sub[second].to_string_lossy()
         );
@@ -1852,6 +1855,7 @@ fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
     }
 
     match flag.as_str() {
+        "/entropy" => entropy::run_mode(&sub),
         "/fuzzy" => fuzzy::run_mode(&sub),
         "/kdf" => kdf::run_mode(&sub),
         "/metadata" => metadata::run_mode(&sub),
@@ -2481,6 +2485,8 @@ mod tests {
         let args: Vec<OsString> = ["/len:64", "some.bin"].iter().map(OsString::from).collect();
         assert_eq!(mode_flag_index(&args), None);
         let args: Vec<OsString> = ["/fuzzy", "/tree"].iter().map(OsString::from).collect();
+        assert_eq!(mode_flag_index(&args), Some(0));
+        let args: Vec<OsString> = ["/entropy", "some.bin"].iter().map(OsString::from).collect();
         assert_eq!(mode_flag_index(&args), Some(0));
         assert_eq!(mode_flag_index(&[]), None);
 

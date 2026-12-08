@@ -501,33 +501,31 @@ pub fn run_mode(args: &[OsString]) {
     }
 
     let mut boost_c = false;
+    let mut end_of_flags = false;
     let mut path_parts: Vec<OsString> = Vec::new();
 
     for arg in raw_args {
-        match arg.to_str() {
-            Some(s) if s.eq_ignore_ascii_case("/boostc") => boost_c = true,
-            _ => path_parts.push(arg),
+        if !end_of_flags
+            && let Some(s) = arg.to_str()
+        {
+            if s == "--" {
+                end_of_flags = true;
+                continue;
+            }
+            if s.eq_ignore_ascii_case("/boostc") {
+                boost_c = true;
+                continue;
+            }
         }
+        path_parts.push(arg);
     }
 
-    if path_parts.is_empty() {
-        eprintln!(
-            "{}Error: No file path provided. Usage: ith_tree [/boostc] <file_path>{}",
-            COLOR_RED, COLOR_RESET
-        );
-        std::process::exit(1);
-    }
-
-    let mut raw_path = OsString::new();
-    for (i, part) in path_parts.iter().enumerate() {
-        if i > 0 {
-            raw_path.push(" ");
+    let file_path = match single_target_path(&path_parts) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
+            std::process::exit(1);
         }
-        raw_path.push(part);
-    }
-    let file_path: PathBuf = match raw_path.to_str() {
-        Some(s) => PathBuf::from(s.trim_matches('"')),
-        None => PathBuf::from(&raw_path),
     };
 
     if !file_path.exists() {
@@ -569,6 +567,37 @@ pub fn run_mode(args: &[OsString]) {
 fn main() {
     let argv: Vec<OsString> = env::args_os().collect();
     run_mode(&argv);
+}
+
+/// Resolve exactly one positional path argument.
+///
+/// A path is one argv element; the caller quotes spaces. Joining several
+/// positionals with spaces would silently hash a different file than the ones
+/// named (`ith_tree a b` must never become `a b`), so any extra positional is an
+/// error and the message shows the quoted form the caller probably intended.
+fn single_target_path(args: &[OsString]) -> Result<PathBuf, String> {
+    let args = match args.first().and_then(|a| a.to_str()) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    let Some(first) = args.first() else {
+        return Err("no file path provided. Usage: ith_tree [/boostc] [--] <file_path>".to_string());
+    };
+    if args.len() > 1 {
+        let mut joined = OsString::new();
+        for (i, part) in args.iter().enumerate() {
+            if i > 0 {
+                joined.push(" ");
+            }
+            joined.push(part);
+        }
+        return Err(format!(
+            "expected exactly one path but got {} arguments; quote paths containing spaces, e.g. \"{}\"",
+            args.len(),
+            sanitize_path(Path::new(&joined))
+        ));
+    }
+    Ok(PathBuf::from(first))
 }
 
 #[cfg(test)]
@@ -692,6 +721,25 @@ mod tests {
             block_size_bytes: 72,
         };
         let _ = hash_with_domain(DOMAIN_LEAF, b"weak", weak);
+    }
+
+    #[test]
+    fn one_path_argument_is_required() {
+        let one = vec![OsString::from("a b.bin")];
+        assert_eq!(single_target_path(&one).unwrap(), PathBuf::from("a b.bin"));
+
+        let two = vec![OsString::from("a.bin"), OsString::from("b.bin")];
+        let err = single_target_path(&two).unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+        assert!(err.contains("\"a.bin b.bin\""), "{err}");
+
+        let dashed = vec![OsString::from("--"), OsString::from("-looks-like-a-flag")];
+        assert_eq!(
+            single_target_path(&dashed).unwrap(),
+            PathBuf::from("-looks-like-a-flag")
+        );
+
+        assert!(single_target_path(&[]).is_err());
     }
 
 }

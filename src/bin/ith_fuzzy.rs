@@ -1,12 +1,16 @@
 use std::env;
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const BASE64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const MAX_SIGNATURE_LEN: usize = 64;
 const STREAM_BUF_SIZE: usize = 64 * 1024;
+const SEARCH_THRESHOLD: f64 = 50.0;
+const SEARCH_MAX_DEPTH: usize = 64;
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MANIFEST_LINE: usize = 1024 * 1024;
 
 const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_GREEN: &str = "\x1b[32m";
@@ -60,6 +64,16 @@ fn sanitize_display(input: &str) -> String {
 
 fn sanitize_path(path: &Path) -> String {
     sanitize_display(&path.to_string_lossy())
+}
+
+/// Windows junctions and mount points are not always reported as symlinks by
+/// `FileType::is_symlink`, but they are reparse points and must not be walked.
+#[cfg(windows)]
+fn is_reparse_point(file_path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    fs::symlink_metadata(file_path)
+        .map(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(true)
 }
 
 fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
@@ -339,14 +353,390 @@ pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
 
     let sig_score = normalized_similarity(s1, s2);
 
-    if let (Some(e1), Some(e2)) = (e1_opt, e2_opt) {
-        if !e1.is_empty() && !e2.is_empty() {
+    match (e1_opt, e2_opt) {
+        (Some(e1), Some(e2)) if !e1.is_empty() && !e2.is_empty() => {
             let ent_score = normalized_similarity(e1, e2);
             return (sig_score * 0.8) + (ent_score * 0.2);
         }
+        _ => {}
     }
 
     sig_score
+}
+
+// -- Similarity search -------------------------------------------------------
+
+#[derive(Debug)]
+struct SearchMatch {
+    score: f64,
+    label: String,
+    hash: String,
+}
+
+#[derive(Debug, Default)]
+struct SearchReport {
+    scanned: usize,
+    dirs: usize,
+    skipped: usize,
+    malformed: usize,
+    matches: Vec<SearchMatch>,
+    manifest: bool,
+}
+
+struct ManifestEntry {
+    hash: String,
+    label: String,
+    line: usize,
+}
+
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+/// A CTPS hash has a power-of-two chunk size of at least four and two
+/// non-empty signature segments. Entropy segments are optional for comparison
+/// compatibility, so they are not required here.
+fn is_valid_ctps_hash(hash: &str) -> bool {
+    const MAX_HASH_INPUT_LEN: usize = 4096;
+    if hash.is_empty() || hash.len() > MAX_HASH_INPUT_LEN {
+        return false;
+    }
+    if hash.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let parts: Vec<&str> = hash.split(':').collect();
+    if !(parts.len() == 4 || parts.len() == 5) {
+        return false;
+    }
+    let Ok(chunk_size) = parts[0].parse::<u64>() else {
+        return false;
+    };
+    chunk_size >= 4
+        && chunk_size.is_power_of_two()
+        && !parts[1].is_empty()
+        && !parts[2].is_empty()
+        && parts[1].chars().count() <= MAX_SIGNATURE_LEN
+        && parts[2].chars().count() <= MAX_SIGNATURE_LEN
+        && parts[1].bytes().all(|byte| BASE64_CHARS.contains(&byte))
+        && parts[2].bytes().all(|byte| BASE64_CHARS.contains(&byte))
+        && parts[3].chars().count() <= MAX_SIGNATURE_LEN
+        && parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
+        && parts.get(4).is_none_or(|tail| {
+            tail.chars().count() <= MAX_SIGNATURE_LEN
+                && tail.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+/// Scan a directory recursively (or parse a manifest) and return every entry
+/// whose fuzzy similarity to `target` is strictly above 50%.
+fn search_fuzzy(target: &str, source: &Path) -> io::Result<SearchReport> {
+    if !is_valid_ctps_hash(target) {
+        return Err(invalid_input(
+            "Target is not a valid CTPS fuzzy hash (expected b:sig_b:sig_2b[:entropy_b[:entropy_2b]])",
+        ));
+    }
+    let meta = fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        return Err(invalid_input("Refusing to search through a symlink"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid_input("Refusing to search through a reparse point"));
+        }
+    }
+    if meta.is_dir() {
+        search_directory(target, source)
+    } else if meta.is_file() {
+        search_manifest(target, source)
+    } else {
+        Err(invalid_input(
+            "Search target must be a directory or a regular manifest file",
+        ))
+    }
+}
+
+fn search_directory(target: &str, root: &Path) -> io::Result<SearchReport> {
+    let mut report = SearchReport::default();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((directory, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(err) if directory == root => return Err(err),
+            Err(_) => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        report.dirs += 1;
+
+        for entry in entries {
+            let Ok(entry) = entry else {
+                report.skipped += 1;
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                report.skipped += 1;
+                continue;
+            };
+            #[cfg(windows)]
+            if is_reparse_point(&entry.path()) {
+                report.skipped += 1;
+                continue;
+            }
+
+            if file_type.is_symlink() {
+                report.skipped += 1;
+                continue;
+            }
+            if file_type.is_dir() {
+                if depth < SEARCH_MAX_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                } else {
+                    report.skipped += 1;
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                report.skipped += 1;
+                continue;
+            }
+
+            let path = entry.path();
+            match get_ctps_fuzzy_hash(&path) {
+                Ok(hash) => {
+                    report.scanned += 1;
+                    let score = compare_ctps_hashes(target, &hash);
+                    if score > SEARCH_THRESHOLD {
+                        report.matches.push(SearchMatch {
+                            score,
+                            label: path.to_string_lossy().into_owned(),
+                            hash,
+                        });
+                    }
+                }
+                Err(_) => report.skipped += 1,
+            }
+        }
+    }
+
+    sort_search_matches(&mut report.matches);
+    Ok(report)
+}
+
+fn search_manifest(target: &str, manifest: &Path) -> io::Result<SearchReport> {
+    let (entries, malformed) = parse_manifest(manifest)?;
+    Ok(rank_manifest_entries(target, entries, malformed))
+}
+
+fn rank_manifest_entries(
+    target: &str,
+    entries: Vec<ManifestEntry>,
+    malformed: usize,
+) -> SearchReport {
+    let mut report = SearchReport {
+        manifest: true,
+        malformed,
+        ..SearchReport::default()
+    };
+
+    for entry in entries {
+        report.scanned += 1;
+        let score = compare_ctps_hashes(target, &entry.hash);
+        if score > SEARCH_THRESHOLD {
+            let label = if entry.label.is_empty() {
+                format!("(manifest entry {})", entry.line)
+            } else {
+                entry.label
+            };
+            report.matches.push(SearchMatch {
+                score,
+                label,
+                hash: entry.hash,
+            });
+        }
+    }
+
+    sort_search_matches(&mut report.matches);
+    report
+}
+
+fn sort_search_matches(matches: &mut [SearchMatch]) {
+    matches.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.label.cmp(&right.label))
+            .then_with(|| left.hash.cmp(&right.hash))
+    });
+}
+
+fn parse_manifest(path: &Path) -> io::Result<(Vec<ManifestEntry>, usize)> {
+    let file = open_regular_file_no_follow(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_MANIFEST_BYTES {
+        return Err(invalid_input(format!(
+            "Manifest is larger than {} MiB",
+            MAX_MANIFEST_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid_input(format!(
+            "Manifest grew beyond {} MiB while reading",
+            MAX_MANIFEST_BYTES / (1024 * 1024)
+        )));
+    }
+
+    Ok(parse_manifest_text(&String::from_utf8_lossy(&bytes)))
+}
+
+fn parse_manifest_text(text: &str) -> (Vec<ManifestEntry>, usize) {
+    let mut entries = Vec::new();
+    let mut malformed = 0usize;
+
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = if index == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            raw_line
+        };
+        if line.len() > MAX_MANIFEST_LINE {
+            malformed += 1;
+            continue;
+        }
+        if is_ignorable_manifest_line(line) {
+            continue;
+        }
+        match parse_manifest_line(line) {
+            Some((hash, label)) => entries.push(ManifestEntry {
+                hash,
+                label,
+                line: line_number,
+            }),
+            None => malformed += 1,
+        }
+    }
+
+    (entries, malformed)
+}
+
+fn is_ignorable_manifest_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+/// Accept `hash [path]` (hash first, the usual form) and `path hash` (path
+/// first). Paths may contain spaces; in hash-first lines everything after the
+/// first token is the label.
+fn parse_manifest_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if is_valid_ctps_hash(trimmed) {
+        return Some((trimmed.to_string(), String::new()));
+    }
+    if let Some((first, rest)) = trimmed
+        .split_once(char::is_whitespace)
+        .filter(|(first, _)| is_valid_ctps_hash(first))
+    {
+        return Some((first.to_string(), rest.trim().to_string()));
+    }
+    if let Some((label, last)) = trimmed.rsplit_once(char::is_whitespace) {
+        let label = label.trim();
+        let last = last.trim();
+        if !label.is_empty() && is_valid_ctps_hash(last) {
+            return Some((last.to_string(), label.to_string()));
+        }
+    }
+    None
+}
+
+fn print_search_report(target: &str, source: &Path, report: &SearchReport) {
+    println!("--- ITH-Fuzzy: similarity search ---");
+    println!("Target: {}", sanitize_display(target));
+    println!(
+        "Source: {} ({})",
+        sanitize_path(source),
+        if report.manifest {
+            "manifest"
+        } else {
+            "directory, recursive"
+        }
+    );
+
+    if report.manifest {
+        println!(
+            "Entries: {} valid ({} malformed/skipped)",
+            report.scanned, report.malformed
+        );
+    } else {
+        println!(
+            "Scanned: {} files in {} directories ({} skipped)",
+            report.scanned, report.dirs, report.skipped
+        );
+    }
+    println!("Threshold: > {:.2}% similarity", SEARCH_THRESHOLD);
+    println!(
+        "Matches above threshold: {}",
+        report.matches.len()
+    );
+    println!();
+
+    if report.matches.is_empty() {
+        if report.manifest && report.scanned == 0 {
+            println!("No CTPS fuzzy hashes found in the manifest.");
+            println!("Expected one hash per line, optionally followed by a path.");
+        } else if !report.manifest && report.scanned == 0 {
+            println!("No regular files were found to scan.");
+        } else {
+            println!("No entries above the threshold.");
+        }
+        return;
+    }
+
+    println!("{:>4}  {:>8}  Path / label", "#", "Score");
+    for (index, matched) in report.matches.iter().enumerate() {
+        println!(
+            "{:>4}  {:>7.2}%  {}",
+            index + 1,
+            matched.score,
+            sanitize_display(&matched.label)
+        );
+        println!("      {}", sanitize_display(&matched.hash));
+    }
+}
+
+fn run_search(target: &str, source: &Path) {
+    if !is_valid_ctps_hash(target) {
+        eprintln!(
+            "{}Error: '{}' is not a valid CTPS fuzzy hash.{}",
+            COLOR_RED,
+            sanitize_display(target),
+            COLOR_RESET
+        );
+        std::process::exit(1);
+    }
+    match search_fuzzy(target, source) {
+        Ok(report) => print_search_report(target, source, &report),
+        Err(err) => {
+            eprintln!(
+                "{}Error searching '{}': {}{}",
+                COLOR_RED,
+                sanitize_path(source),
+                sanitize_display(&err.to_string()),
+                COLOR_RESET
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Entry point shared by the standalone `ith_fuzzy` binary and `ith_hash /fuzzy`.
@@ -357,52 +747,99 @@ pub fn run_mode(args: &[OsString]) {
         println!("--- ITH-Fuzzy: CTPS Fuzzy Hashing Tool ---");
         println!("Generation:  ith_fuzzy <file_path>");
         println!("Comparison:  ith_fuzzy /compare <hash_1> <hash_2>");
+        println!("Search:      ith_fuzzy /search <target_hash> <directory_or_manifest>");
+        println!("             ranks every match above 50% similarity");
         return;
     }
 
-    let is_compare = raw_args[0]
+    let first_flag = raw_args[0]
         .to_str()
-        .is_some_and(|s| s == "/compare" || s == "--compare");
-    if is_compare {
-        if raw_args.len() < 3 {
-            eprintln!(
-                "{}Error: Two target hashes are required for comparison.{}",
-                COLOR_RED, COLOR_RESET
-            );
-            std::process::exit(1);
+        .map(|value| value.to_ascii_lowercase());
+    if let Some(flag) = first_flag.as_deref() {
+        if matches!(flag, "/help" | "--help" | "-h" | "-help") {
+            println!("--- ITH-Fuzzy: CTPS Fuzzy Hashing Tool ---");
+            println!("Generation:  ith_fuzzy <file_path>");
+            println!("Comparison:  ith_fuzzy /compare <hash_1> <hash_2>");
+            println!("Search:      ith_fuzzy /search <target_hash> <directory_or_manifest>");
+            println!();
+            println!("A manifest is a text file with one CTPS fuzzy hash per line,");
+            println!("optionally followed by a path or label: '<hash> [path]'.");
+            println!("A path-first line '<path> <hash>' is also accepted. Lines starting");
+            println!("with '#' are ignored. Matches are ranked by descending similarity;");
+            println!("only scores above 50% are listed.");
+            return;
         }
-        let (Some(h1), Some(h2)) = (raw_args[1].to_str(), raw_args[2].to_str()) else {
-            eprintln!(
-                "{}Error: Hash arguments must be valid UTF-8.{}",
-                COLOR_RED, COLOR_RESET
-            );
-            std::process::exit(1);
-        };
-        let score = compare_ctps_hashes(h1, h2);
-        if score > 50.0 {
-            println!(
-                "{}Similarity Score: {:.2}% [MATCH]{}",
-                COLOR_GREEN, score, COLOR_RESET
-            );
-        } else {
-            println!(
-                "{}Similarity Score: {:.2}% [MISMATCH]{}",
-                COLOR_RED, score, COLOR_RESET
-            );
+        if matches!(flag, "/compare" | "--compare") {
+            if raw_args.len() != 3 {
+                eprintln!(
+                    "{}Error: /compare requires exactly two hashes: /compare <hash_1> <hash_2>.{}",
+                    COLOR_RED, COLOR_RESET
+                );
+                std::process::exit(1);
+            }
+            let (Some(h1), Some(h2)) = (raw_args[1].to_str(), raw_args[2].to_str()) else {
+                eprintln!(
+                    "{}Error: Hash arguments must be valid UTF-8.{}",
+                    COLOR_RED, COLOR_RESET
+                );
+                std::process::exit(1);
+            };
+            for (label, hash) in [("hash_1", h1), ("hash_2", h2)] {
+                if !is_valid_ctps_hash(hash) {
+                    eprintln!(
+                        "{}Error: {} is not a valid CTPS fuzzy hash (expected b:sig_b:sig_2b[:entropy_b[:entropy_2b]] with b a power of two >= 4 and segments of at most {} characters).{}",
+                        COLOR_RED, label, MAX_SIGNATURE_LEN, COLOR_RESET
+                    );
+                    std::process::exit(1);
+                }
+            }
+            let score = compare_ctps_hashes(h1, h2);
+            if score > SEARCH_THRESHOLD {
+                println!(
+                    "{}Similarity Score: {:.2}% [MATCH]{}",
+                    COLOR_GREEN, score, COLOR_RESET
+                );
+            } else {
+                println!(
+                    "{}Similarity Score: {:.2}% [MISMATCH]{}",
+                    COLOR_RED, score, COLOR_RESET
+                );
+            }
+            return;
         }
-        return;
+        if matches!(flag, "/search" | "--search") {
+            if raw_args.len() != 3 {
+                eprintln!(
+                    "{}Error: /search requires exactly <target_hash> <directory_or_manifest>.{}",
+                    COLOR_RED, COLOR_RESET
+                );
+                std::process::exit(1);
+            }
+            let Some(target) = raw_args[1].to_str() else {
+                eprintln!(
+                    "{}Error: The target hash must be valid UTF-8.{}",
+                    COLOR_RED, COLOR_RESET
+                );
+                std::process::exit(1);
+            };
+            let source = match single_target_path(&raw_args[2..]) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
+                    std::process::exit(1);
+                }
+            };
+            run_search(target, &source);
+            return;
+        }
     }
 
-    let mut raw_path = OsString::new();
-    for (i, part) in raw_args.iter().enumerate() {
-        if i > 0 {
-            raw_path.push(" ");
+    let file_path = match single_target_path(&raw_args) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("{}Error: {}{}", COLOR_RED, msg, COLOR_RESET);
+            std::process::exit(1);
         }
-        raw_path.push(part);
-    }
-    let file_path: PathBuf = match raw_path.to_str() {
-        Some(s) => PathBuf::from(s.trim_matches('"')),
-        None => PathBuf::from(&raw_path),
     };
 
     match get_ctps_fuzzy_hash(&file_path) {
@@ -420,13 +857,42 @@ pub fn run_mode(args: &[OsString]) {
     }
 }
 
+/// Resolve exactly one positional path argument.
+///
+/// A path is one argv element; the caller quotes spaces. Joining several
+/// positionals with spaces would silently hash a different file than the ones
+/// named, so any extra positional is an error.
+fn single_target_path(args: &[OsString]) -> Result<PathBuf, String> {
+    let args = match args.first().and_then(|a| a.to_str()) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    let Some(first) = args.first() else {
+        return Err("no file path provided. Usage: ith_fuzzy [--] <file_path>".to_string());
+    };
+    if args.len() > 1 {
+        let mut joined = OsString::new();
+        for (i, part) in args.iter().enumerate() {
+            if i > 0 {
+                joined.push(" ");
+            }
+            joined.push(part);
+        }
+        return Err(format!(
+            "expected exactly one path but got {} arguments; quote paths containing spaces, e.g. \"{}\"",
+            args.len(),
+            sanitize_path(Path::new(&joined))
+        ));
+    }
+    Ok(PathBuf::from(first))
+}
+
 // Only the standalone binary uses this entry point; dead code once merged into `ith_hash`.
 #[allow(dead_code)]
 fn main() {
     let argv: Vec<OsString> = env::args_os().collect();
     run_mode(&argv);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +1080,134 @@ mod tests {
         let a = "4096:ABCD:ABCD:";
         let b = "4096:ABCE:ABCE:";
         assert!((compare_ctps_hashes(a, b) - 75.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn search_directory_ranks_matches_from_a_real_tree() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("Bin");
+        let anchor_path = root.join("ith_fuzzy.rs");
+        let target = get_ctps_fuzzy_hash(&anchor_path).expect("hash the anchor source file");
+        let report = search_fuzzy(&target, &root).expect("search the source directory");
+
+        assert!(
+            search_fuzzy("not a fuzzy hash", &root).is_err(),
+            "an invalid search target must be rejected"
+        );
+
+        assert!(!report.manifest);
+        assert!(report.scanned >= 3, "expected several regular source files");
+        // The directory may legitimately contain tooling subdirectories, so only
+        // require that the walk descended at least one level.
+        assert!(report.dirs >= 1, "expected at least one subdirectory");
+        assert!(!report.matches.is_empty(), "the anchor itself must match");
+        assert_eq!(report.matches[0].score, 100.0);
+        assert!(report.matches[0].label.ends_with("ith_fuzzy.rs"));
+        assert_eq!(report.matches[0].hash, target);
+        for pair in report.matches.windows(2) {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "matches must be ranked in descending order"
+            );
+        }
+        for matched in &report.matches {
+            assert!(
+                matched.score > SEARCH_THRESHOLD,
+                "{} entered the list with {:.2}%",
+                matched.label,
+                matched.score
+            );
+        }
+    }
+
+    #[test]
+    fn search_manifest_parses_hash_first_and_path_first_lines() {
+        let target = "4096:AAAABBBB:CCCCDDDD:0123:0123";
+        let other = "4096:AAAABBBE:CCCCDDDD:0124:0124";
+        let unrelated = "4:A:A:0:0";
+        let manifest = format!(
+            "\u{feff}# fuzzy manifest\n\
+             {target}  anchor file with spaces\n\
+             {other}\n\
+             C:\\path\\first.exe {other}\n\
+             {unrelated}\n\
+             this line is not a hash\n"
+        );
+
+        let (entries, malformed) = parse_manifest_text(&manifest);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(malformed, 1);
+        assert_eq!(entries[0].hash, target);
+        assert_eq!(entries[0].label, "anchor file with spaces");
+        assert_eq!(entries[1].hash, other);
+        assert_eq!(entries[1].label, "");
+        assert_eq!(entries[2].hash, other);
+        assert_eq!(entries[2].label, "C:\\path\\first.exe");
+
+        let report = rank_manifest_entries(target, entries, malformed);
+        assert!(report.manifest);
+        assert_eq!(report.scanned, 4);
+        assert_eq!(report.malformed, 1);
+        assert_eq!(report.matches.len(), 3, "the incompatible resolution must be filtered");
+        assert_eq!(report.matches[0].score, 100.0);
+        assert_eq!(report.matches[0].hash, target);
+        assert_eq!(report.matches[0].label, "anchor file with spaces");
+    }
+
+    #[test]
+    fn manifest_line_parser_handles_forms_and_rejects_noise() {
+        let hash = "2048:QUJD:REVG:0123:0123";
+        assert_eq!(
+            parse_manifest_line(hash),
+            Some((hash.to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_manifest_line(&format!("  {hash}   path with spaces  ")),
+            Some((hash.to_string(), "path with spaces".to_string()))
+        );
+        assert_eq!(
+            parse_manifest_line(&format!("path with spaces   {hash}")),
+            Some((hash.to_string(), "path with spaces".to_string()))
+        );
+        assert_eq!(parse_manifest_line("# comment"), None);
+        assert_eq!(parse_manifest_line("not a hash at all"), None);
+        assert_eq!(parse_manifest_line(""), None);
+    }
+
+    #[test]
+    fn search_hash_validation_matches_generated_shape() {
+        assert!(is_valid_ctps_hash("4:A:A:0:0"));
+        assert!(is_valid_ctps_hash("4096:ABCD:EFGH:0123:0123"));
+        assert!(!is_valid_ctps_hash(""));
+        assert!(!is_valid_ctps_hash("4096:"));
+        assert!(!is_valid_ctps_hash("3:A:A:0:0"));
+        assert!(!is_valid_ctps_hash("4097:A:A:0:0"));
+        assert!(!is_valid_ctps_hash("4096::A:0:0"));
+    }
+
+    #[test]
+    fn oversized_segments_are_not_valid_hashes() {
+        // The comparator only looks at the first MAX_SIGNATURE_LEN characters, so a
+        // longer segment must be rejected instead of silently truncated.
+        let long_sig = "A".repeat(MAX_SIGNATURE_LEN + 1);
+        let at_limit = "A".repeat(MAX_SIGNATURE_LEN);
+        assert!(!is_valid_ctps_hash(&format!("4:{long_sig}:{at_limit}:0:0")));
+        assert!(!is_valid_ctps_hash(&format!("4:{at_limit}:{long_sig}:0:0")));
+        assert!(!is_valid_ctps_hash(&format!("4:{at_limit}:{at_limit}:{}:0", "0".repeat(65))));
+        assert!(!is_valid_ctps_hash(&format!("4:{at_limit}:{at_limit}:0:{}", "0".repeat(65))));
+        assert!(is_valid_ctps_hash(&format!("4:{at_limit}:{at_limit}:0:0")));
+    }
+
+    #[test]
+    fn one_path_argument_is_required() {
+        assert_eq!(
+            single_target_path(&[OsString::from("a b.bin")]).unwrap(),
+            PathBuf::from("a b.bin")
+        );
+        let err = single_target_path(&[OsString::from("a.bin"), OsString::from("b.bin")])
+            .unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+        assert!(single_target_path(&[]).is_err());
     }
 }

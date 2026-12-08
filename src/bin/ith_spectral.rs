@@ -547,16 +547,12 @@ pub fn run_mode(args: &[OsString]) {
         return;
     }
 
-    let mut raw_path = OsString::new();
-    for (i, part) in raw_args.iter().enumerate() {
-        if i > 0 {
-            raw_path.push(" ");
+    let file_path = match single_target_path(&raw_args) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("\x1b[31mError: {}\x1b[0m", sanitize_display(&msg));
+            std::process::exit(1);
         }
-        raw_path.push(part);
-    }
-    let file_path: PathBuf = match raw_path.to_str() {
-        Some(s) => PathBuf::from(s.trim_matches('"')),
-        None => PathBuf::from(&raw_path),
     };
 
     let file = match open_regular_file_no_follow(&file_path) {
@@ -614,6 +610,36 @@ pub fn run_mode(args: &[OsString]) {
 fn main() {
     let argv: Vec<OsString> = env::args_os().collect();
     run_mode(&argv);
+}
+
+/// Resolve exactly one positional path argument.
+///
+/// A path is one argv element; the caller quotes spaces. Joining several
+/// positionals with spaces would silently hash a different file than the ones
+/// named, so any extra positional is an error.
+fn single_target_path(args: &[OsString]) -> Result<PathBuf, String> {
+    let args = match args.first().and_then(|a| a.to_str()) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    let Some(first) = args.first() else {
+        return Err("no file path provided. Usage: ith_spectral [--] <file_path>".to_string());
+    };
+    if args.len() > 1 {
+        let mut joined = OsString::new();
+        for (i, part) in args.iter().enumerate() {
+            if i > 0 {
+                joined.push(" ");
+            }
+            joined.push(part);
+        }
+        return Err(format!(
+            "expected exactly one path but got {} arguments; quote paths containing spaces, e.g. \"{}\"",
+            args.len(),
+            sanitize_path(std::path::Path::new(&joined))
+        ));
+    }
+    Ok(PathBuf::from(first))
 }
 
 #[cfg(test)]
@@ -1018,5 +1044,21 @@ mod tests {
         }
         let mean = total / 1024;
         assert!((495..=525).contains(&mean), "mean diffusion {mean}/1024 is off target");
+    }
+
+    #[test]
+    fn one_path_argument_is_required() {
+        assert_eq!(
+            single_target_path(&[OsString::from("a b.bin")]).unwrap(),
+            PathBuf::from("a b.bin")
+        );
+        let err = single_target_path(&[OsString::from("a.bin"), OsString::from("b.bin")])
+            .unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+        assert_eq!(
+            single_target_path(&[OsString::from("--"), OsString::from("-x")]).unwrap(),
+            PathBuf::from("-x")
+        );
+        assert!(single_target_path(&[]).is_err());
     }
 }
