@@ -16,30 +16,113 @@ const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_RED: &str = "\x1b[31m";
 
-#[cfg(unix)]
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(unix)]
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const O_NONBLOCK: i32 = 0x0004;
+/// Chunker bounds. A cut needs at least `b` bytes (so 64 signature characters
+/// always cover the whole file when `b` is chosen for it), and a chunk is
+/// force-cut at `8 * b` bytes so runs that never trigger cannot collapse a
+/// large file into a single signature character.
+const MAX_CHUNK_FACTOR: u64 = 8;
+/// Smallest block size accepted by the CTPS hash format.
+const MIN_BLOCK_SIZE: u64 = 4;
+/// Largest block size the generator will choose. Beyond 2^32 the 64-char
+/// signature is exhausted even for multi-terabyte files.
+const MAX_BLOCK_SIZE: u64 = 1 << 32;
+/// After this many identical bytes the Gear rolling hash has converged to its
+/// fixed point `-GEAR[x]`; triggers are suppressed there so constant runs are
+/// bounded by the max-chunk cut instead of never cutting or cutting every step.
+const CONSTANT_RUN_BYTES: u32 = 64;
+/// Minimum common substring (in characters) required before two signatures are
+/// considered related. Mirrors the classic fuzzy-hash short-match guard.
+const MIN_COMMON_SUBSTRING: usize = 7;
 
-#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_CLOEXEC: i32 = 0o2000000;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0x01000000;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
-const O_CLOEXEC: i32 = 0x00100000;
+// ── Verified platform open flags ────────────────────────────────────────────
+// Raw O_* values differ between ABIs; they are only passed where verified.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "arm",
+        target_arch = "aarch64"
+    )
+))]
+const UNIX_OPEN_FLAGS: Option<i32> = {
+    const O_NONBLOCK: i32 = 0o4000;
+    const O_CLOEXEC: i32 = 0o2000000;
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    Some(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+};
+#[cfg(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004 | 0x0100_0000);
+#[cfg(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004 | 0x0010_0000);
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    )),
+    not(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+const UNIX_OPEN_FLAGS: Option<i32> = None;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "arm",
+        target_arch = "aarch64"
+    )
+))]
+const UNIX_DIR_OPEN_FLAGS: Option<i32> = {
+    const O_CLOEXEC: i32 = 0o2000000;
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_DIRECTORY: i32 = 0o40000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_DIRECTORY: i32 = 0o200000;
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    Some(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+};
+#[cfg(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_DIR_OPEN_FLAGS: Option<i32> = Some(0x0010_0000 | 0x0100 | 0x0100_0000);
+#[cfg(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_DIR_OPEN_FLAGS: Option<i32> = Some(0x0002_0000 | 0x0100 | 0x0010_0000);
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    )),
+    not(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+const UNIX_DIR_OPEN_FLAGS: Option<i32> = None;
 
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
@@ -94,9 +177,9 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    {
+    if let Some(flags) = UNIX_OPEN_FLAGS {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        opts.custom_flags(flags);
     }
     #[cfg(windows)]
     {
@@ -123,6 +206,104 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+/// Open a directory without following a final-component symlink / reparse
+/// point, so a directory-to-symlink swap during the walk cannot redirect it.
+fn open_dir_no_follow(dir_path: &Path) -> io::Result<File> {
+    let sym_meta = std::fs::symlink_metadata(dir_path)?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to follow symlink",
+        ));
+    }
+    if !sym_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target is not a directory",
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if let Some(flags) = UNIX_DIR_OPEN_FLAGS {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    let dir = opts.open(dir_path)?;
+    let meta = dir.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to follow reparse point / symlink",
+            ));
+        }
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target descriptor is not a directory",
+        ));
+    }
+    Ok(dir)
+}
+
+/// List a pinned directory's entries. On Unix the handle is enumerated through
+/// `/dev/fd` or `/proc/self/fd`, so the names come from the opened directory
+/// rather than a fresh path lookup. Only if neither descriptor path exists is
+/// the path re-resolved, after an inode/device recheck.
+fn read_dir_entries(
+    dir: &File,
+    logical_path: &Path,
+) -> io::Result<Vec<(OsString, std::fs::FileType)>> {
+    #[cfg(not(unix))]
+    let _ = dir;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = dir.as_raw_fd();
+        for prefix in ["/dev/fd/", "/proc/self/fd/"] {
+            let fd_path = format!("{}{}", prefix, fd);
+            if let Ok(rd) = std::fs::read_dir(&fd_path) {
+                let mut entries = Vec::new();
+                for entry in rd {
+                    let entry = entry?;
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    entries.push((entry.file_name(), file_type));
+                }
+                return Ok(entries);
+            }
+        }
+        use std::os::unix::fs::MetadataExt;
+        let fd_meta = dir.metadata()?;
+        let path_meta = std::fs::symlink_metadata(logical_path)?;
+        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+            return Err(invalid_input(
+                "TOCTOU race detected: directory changed during traversal",
+            ));
+        }
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(logical_path)? {
+        let entry = entry?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        entries.push((entry.file_name(), file_type));
+    }
+    Ok(entries)
 }
 
 const fn generate_gear_matrix() -> [u64; 256] {
@@ -180,7 +361,7 @@ impl ChunkState {
         h = h.wrapping_mul(0xc2b2_ae35);
         h ^= h >> 16;
 
-        let folded = (h ^ (h >> 6) ^ (h >> 12) ^ (h >> 18) ^ (h >> 24)) & 0x3F;
+        let folded = (h ^ (h >> 6) ^ (h >> 12) ^ (h >> 18) ^ (h >> 24) ^ (h >> 30)) & 0x3F;
         BASE64_CHARS[folded as usize] as char
     }
 
@@ -205,21 +386,44 @@ impl ChunkState {
 pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
     let mut file = open_regular_file_no_follow(file_path.as_ref())?;
     let file_size = file.metadata()?.len();
+    ctps_fuzzy_hash_stream(&mut file, file_size)
+}
 
+fn choose_block_size(file_size: u64) -> u64 {
+    let mut b: u64 = MIN_BLOCK_SIZE;
+    while b * (MAX_SIGNATURE_LEN as u64) < file_size && b < MAX_BLOCK_SIZE {
+        b *= 2;
+    }
+    b
+}
+
+/// Stream a file of `file_size` bytes into a CTPS fuzzy hash.
+///
+/// Chunking is content-defined (Gear rolling hash) with three guards:
+/// - a cut needs at least `b` bytes, so 64 signature characters always cover
+///   the whole file for the chosen `b` (no silent tail loss);
+/// - a chunk is force-cut at `MAX_CHUNK_FACTOR * b` bytes, so a region that
+///   never triggers (e.g. a long constant run) cannot collapse to one chunk;
+/// - triggers are ignored once 64 identical bytes have driven the Gear hash to
+///   its fixed point `-GEAR[x]`, which otherwise either never fires (zero runs)
+///   or fires on every byte (some other byte values at small `b`).
+fn ctps_fuzzy_hash_stream<R: Read>(reader: &mut R, file_size: u64) -> io::Result<String> {
     if file_size == 0 {
         return Ok("4:A:A:0:0".to_string());
     }
 
-    let mut b: u64 = 4;
-    while b * (MAX_SIGNATURE_LEN as u64) < file_size && b < 4_194_304 {
-        b *= 2;
-    }
+    let b = choose_block_size(file_size);
     let b2 = b * 2;
 
     let shift_b = 64 - b.trailing_zeros();
     let mask_b = b - 1;
     let shift_2b = 64 - b2.trailing_zeros();
     let mask_2b = b2 - 1;
+
+    let min_b = b;
+    let max_b = b.saturating_mul(MAX_CHUNK_FACTOR);
+    let min_2b = b2;
+    let max_2b = b2.saturating_mul(MAX_CHUNK_FACTOR);
 
     let mut sig_b = String::with_capacity(MAX_SIGNATURE_LEN);
     let mut sig_2b = String::with_capacity(MAX_SIGNATURE_LEN);
@@ -229,33 +433,42 @@ pub fn get_ctps_fuzzy_hash<P: AsRef<Path>>(file_path: P) -> io::Result<String> {
     let mut state_b = ChunkState::new();
     let mut state_2b = ChunkState::new();
     let mut rolling_hash = 0u64;
+    let mut run_byte = 0u8;
+    let mut run_len: u32 = 0;
 
     let mut buf = [0u8; STREAM_BUF_SIZE];
 
     loop {
-        let bytes_read = file.read(&mut buf)?;
+        let bytes_read = reader.read(&mut buf)?;
         if bytes_read == 0 {
             break;
         }
 
         for &byte in &buf[..bytes_read] {
             rolling_hash = (rolling_hash << 1).wrapping_add(GEAR_MATRIX[byte as usize]);
+
+            if run_len > 0 && byte == run_byte {
+                run_len = run_len.saturating_add(1);
+            } else {
+                run_byte = byte;
+                run_len = 1;
+            }
+            let constant_run = run_len >= CONSTANT_RUN_BYTES;
+
             state_b.update(byte);
             state_2b.update(byte);
 
-            if (rolling_hash >> shift_b) == mask_b
-                && state_b.len >= b / 2
-                && sig_b.len() < MAX_SIGNATURE_LEN - 1
-            {
+            let trigger_b =
+                !constant_run && (rolling_hash >> shift_b) == mask_b && state_b.len >= min_b;
+            if (trigger_b || state_b.len >= max_b) && sig_b.len() < MAX_SIGNATURE_LEN - 1 {
                 sig_b.push(state_b.finalize_base64_char());
                 ent_b.push(state_b.finalize_entropy_char());
                 state_b.reset();
             }
 
-            if (rolling_hash >> shift_2b) == mask_2b
-                && state_2b.len >= b2 / 2
-                && sig_2b.len() < MAX_SIGNATURE_LEN - 1
-            {
+            let trigger_2b =
+                !constant_run && (rolling_hash >> shift_2b) == mask_2b && state_2b.len >= min_2b;
+            if (trigger_2b || state_2b.len >= max_2b) && sig_2b.len() < MAX_SIGNATURE_LEN - 1 {
                 sig_2b.push(state_2b.finalize_base64_char());
                 ent_2b.push(state_2b.finalize_entropy_char());
                 state_2b.reset();
@@ -318,50 +531,83 @@ fn normalized_similarity(s1: &str, s2: &str) -> f64 {
     (1.0 - (dist as f64 / max_len as f64)) * 100.0
 }
 
+/// True when `a` and `b` share a contiguous run of at least `min_len`
+/// characters. Prevents unrelated signatures from scoring through incidental
+/// single-character matches.
+fn has_common_substring(a: &str, b: &str, min_len: usize) -> bool {
+    if min_len == 0 {
+        return true;
+    }
+    let av: Vec<char> = a.chars().take(MAX_SIGNATURE_LEN).collect();
+    let bv: Vec<char> = b.chars().take(MAX_SIGNATURE_LEN).collect();
+    if av.len() < min_len || bv.len() < min_len {
+        return false;
+    }
+    av.windows(min_len)
+        .any(|window| bv.windows(min_len).any(|other| other == window))
+}
+
+/// Score one signature pair. Entropy only modulates the signature score
+/// (`sig * (0.8 + 0.2 * ent)`), so two unrelated high-entropy files can no
+/// longer collect a 20% floor from matching entropy characters alone.
+fn score_pair(s1: &str, e1: Option<&str>, s2: &str, e2: Option<&str>) -> f64 {
+    let sig_score = normalized_similarity(s1, s2);
+    if sig_score <= 0.0 {
+        return 0.0;
+    }
+    let len1 = s1.chars().take(MAX_SIGNATURE_LEN).count();
+    let len2 = s2.chars().take(MAX_SIGNATURE_LEN).count();
+    let shorter = len1.min(len2);
+    // Short signatures require a proportionally shorter shared run; long ones
+    // use the classic 7-character guard.
+    let guard = (shorter / 2).clamp(1, MIN_COMMON_SUBSTRING);
+    if !has_common_substring(s1, s2, guard) {
+        return 0.0;
+    }
+    match (e1, e2) {
+        (Some(e1), Some(e2)) => {
+            let ent_score = normalized_similarity(e1, e2);
+            sig_score * (0.8 + 0.2 * (ent_score / 100.0))
+        }
+        _ => sig_score,
+    }
+}
+
+fn entropy_segment<'a>(parts: &[&'a str], index: usize) -> Option<&'a str> {
+    parts.get(index).copied().filter(|segment| !segment.is_empty())
+}
+
 pub fn compare_ctps_hashes(h1: &str, h2: &str) -> f64 {
-    const MAX_HASH_INPUT_LEN: usize = 4096;
-    if h1.len() > MAX_HASH_INPUT_LEN || h2.len() > MAX_HASH_INPUT_LEN {
+    if !is_valid_ctps_hash(h1) || !is_valid_ctps_hash(h2) {
         return 0.0;
     }
 
     let p1: Vec<&str> = h1.split(':').collect();
     let p2: Vec<&str> = h2.split(':').collect();
-    if p1.len() < 4 || p2.len() < 4 {
-        return 0.0;
+    let b1: u64 = p1[0].parse::<u64>().unwrap_or(0);
+    let b2: u64 = p2[0].parse::<u64>().unwrap_or(0);
+
+    let e1_b = entropy_segment(&p1, 3);
+    let e1_2b = entropy_segment(&p1, 4);
+    let e2_b = entropy_segment(&p2, 3);
+    let e2_2b = entropy_segment(&p2, 4);
+
+    if b1 == b2 {
+        // Both resolutions are available: take the better alignment instead of
+        // discarding the 2b signature.
+        let at_b = score_pair(p1[1], e1_b, p2[1], e2_b);
+        let at_2b = score_pair(p1[2], e1_2b, p2[2], e2_2b);
+        return at_b.max(at_2b);
     }
-
-    let b1: u64 = match p1[0].parse::<u64>() {
-        Ok(val) if val >= 4 && val.is_power_of_two() => val,
-        _ => return 0.0,
-    };
-    let b2: u64 = match p2[0].parse::<u64>() {
-        Ok(val) if val >= 4 && val.is_power_of_two() => val,
-        _ => return 0.0,
-    };
-
-    let (s1, s2, e1_opt, e2_opt) = if b1 == b2 {
-        (p1[1], p2[1], Some(p1[3]), Some(p2[3]))
-    } else if b2.checked_mul(2) == Some(b1) {
-        let e2 = p2.get(4).copied();
-        (p1[1], p2[2], Some(p1[3]), e2)
-    } else if b1.checked_mul(2) == Some(b2) {
-        let e1 = p1.get(4).copied();
-        (p1[2], p2[1], e1, Some(p2[3]))
-    } else {
-        return 0.0;
-    };
-
-    let sig_score = normalized_similarity(s1, s2);
-
-    match (e1_opt, e2_opt) {
-        (Some(e1), Some(e2)) if !e1.is_empty() && !e2.is_empty() => {
-            let ent_score = normalized_similarity(e1, e2);
-            return (sig_score * 0.8) + (ent_score * 0.2);
-        }
-        _ => {}
+    if b2.checked_mul(2) == Some(b1) {
+        // h1 is the finer resolution: its b-signature lines up with h2's
+        // 2b-signature, and entropy_b with entropy_2b.
+        return score_pair(p1[1], e1_b, p2[2], e2_2b);
     }
-
-    sig_score
+    if b1.checked_mul(2) == Some(b2) {
+        return score_pair(p1[2], e1_2b, p2[1], e2_b);
+    }
+    0.0
 }
 
 // -- Similarity search -------------------------------------------------------
@@ -393,9 +639,10 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-/// A CTPS hash has a power-of-two chunk size of at least four and two
-/// non-empty signature segments. Entropy segments are optional for comparison
-/// compatibility, so they are not required here.
+/// A CTPS hash is `b:sig_b:sig_2b[:entropy_b[:entropy_2b]]` with a
+/// power-of-two chunk size of at least four and two non-empty base64 signature
+/// segments of at most 64 characters. Entropy segments are optional (3-, 4- and
+/// 5-part hashes are all accepted) and, when present, must be hex.
 fn is_valid_ctps_hash(hash: &str) -> bool {
     const MAX_HASH_INPUT_LEN: usize = 4096;
     if hash.is_empty() || hash.len() > MAX_HASH_INPUT_LEN {
@@ -405,11 +652,15 @@ fn is_valid_ctps_hash(hash: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = hash.split(':').collect();
-    if !(parts.len() == 4 || parts.len() == 5) {
+    if !(3..=5).contains(&parts.len()) {
         return false;
     }
     let Ok(chunk_size) = parts[0].parse::<u64>() else {
         return false;
+    };
+    let valid_entropy = |segment: &str| {
+        segment.chars().count() <= MAX_SIGNATURE_LEN
+            && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
     };
     chunk_size >= 4
         && chunk_size.is_power_of_two()
@@ -419,12 +670,8 @@ fn is_valid_ctps_hash(hash: &str) -> bool {
         && parts[2].chars().count() <= MAX_SIGNATURE_LEN
         && parts[1].bytes().all(|byte| BASE64_CHARS.contains(&byte))
         && parts[2].bytes().all(|byte| BASE64_CHARS.contains(&byte))
-        && parts[3].chars().count() <= MAX_SIGNATURE_LEN
-        && parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
-        && parts.get(4).is_none_or(|tail| {
-            tail.chars().count() <= MAX_SIGNATURE_LEN
-                && tail.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+        && parts.get(3).is_none_or(|segment| valid_entropy(segment))
+        && parts.get(4).is_none_or(|tail| valid_entropy(tail))
 }
 
 /// Scan a directory recursively (or parse a manifest) and return every entry
@@ -462,7 +709,17 @@ fn search_directory(target: &str, root: &Path) -> io::Result<SearchReport> {
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((directory, depth)) = stack.pop() {
-        let entries = match fs::read_dir(&directory) {
+        // Pin the directory with O_NOFOLLOW|O_DIRECTORY (verified platforms) so
+        // a subdirectory swapped for a symlink after enumeration is refused.
+        let pinned_dir = match open_dir_no_follow(&directory) {
+            Ok(dir) => dir,
+            Err(err) if directory == root => return Err(err),
+            Err(_) => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        let entries = match read_dir_entries(&pinned_dir, &directory) {
             Ok(entries) => entries,
             Err(err) if directory == root => return Err(err),
             Err(_) => {
@@ -472,17 +729,10 @@ fn search_directory(target: &str, root: &Path) -> io::Result<SearchReport> {
         };
         report.dirs += 1;
 
-        for entry in entries {
-            let Ok(entry) = entry else {
-                report.skipped += 1;
-                continue;
-            };
-            let Ok(file_type) = entry.file_type() else {
-                report.skipped += 1;
-                continue;
-            };
+        for (name, file_type) in entries {
+            let path = directory.join(&name);
             #[cfg(windows)]
-            if is_reparse_point(&entry.path()) {
+            if is_reparse_point(&path) {
                 report.skipped += 1;
                 continue;
             }
@@ -493,7 +743,7 @@ fn search_directory(target: &str, root: &Path) -> io::Result<SearchReport> {
             }
             if file_type.is_dir() {
                 if depth < SEARCH_MAX_DEPTH {
-                    stack.push((entry.path(), depth + 1));
+                    stack.push((path, depth + 1));
                 } else {
                     report.skipped += 1;
                 }
@@ -504,7 +754,6 @@ fn search_directory(target: &str, root: &Path) -> io::Result<SearchReport> {
                 continue;
             }
 
-            let path = entry.path();
             match get_ctps_fuzzy_hash(&path) {
                 Ok(hash) => {
                     report.scanned += 1;
@@ -808,9 +1057,9 @@ pub fn run_mode(args: &[OsString]) {
             return;
         }
         if matches!(flag, "/search" | "--search") {
-            if raw_args.len() != 3 {
+            if raw_args.len() < 3 {
                 eprintln!(
-                    "{}Error: /search requires exactly <target_hash> <directory_or_manifest>.{}",
+                    "{}Error: /search requires <target_hash> [--] <directory_or_manifest>.{}",
                     COLOR_RED, COLOR_RESET
                 );
                 std::process::exit(1);
@@ -822,6 +1071,9 @@ pub fn run_mode(args: &[OsString]) {
                 );
                 std::process::exit(1);
             };
+            // `single_target_path` handles a leading `--`, so
+            // `/search <hash> -- <path>` works and a second positional is
+            // still rejected.
             let source = match single_target_path(&raw_args[2..]) {
                 Ok(path) => path,
                 Err(msg) => {
@@ -1042,12 +1294,123 @@ mod tests {
         for (e1, e2) in pairs {
             let a = format!("4096:ABCDEF:ABCDEF:{e1}:{e2}");
             let b = format!("4096:ABCDEF:ABCDEF:{e2}:{e1}");
-            let expected = (normalized_similarity("ABCDEF", "ABCDEF") * 0.8)
-                + (normalized_similarity(e1, e2) * 0.2);
+            let sig = normalized_similarity("ABCDEF", "ABCDEF");
+            let ent = normalized_similarity(e1, e2);
+            let expected = sig * (0.8 + 0.2 * (ent / 100.0));
             let score = compare_ctps_hashes(&a, &b);
-            assert!((score - expected).abs() < 1e-9, "composite score must be 0.8*sig + 0.2*ent ({e1}/{e2})");
+            assert!((score - expected).abs() < 1e-9, "composite score must be sig * (0.8 + 0.2 * ent) ({e1}/{e2})");
             assert!((80.0..=100.0).contains(&score), "identical signatures bound the score to [80, 100]");
         }
+    }
+
+    #[test]
+    fn entropy_alone_cannot_inflate_unrelated_signatures() {
+        // High-entropy unrelated files share the 'f' entropy chars; that must
+        // not grant a similarity floor on its own.
+        let a = "4096:AAAAAAAA:CCCCCCCC:ffff:ffff";
+        let b = "4096:BBBBBBBB:DDDDDDDD:ffff:ffff";
+        assert_eq!(compare_ctps_hashes(a, b), 0.0);
+        assert!(normalized_similarity("AAAAAAAA", "BBBBBBBB") == 0.0);
+    }
+
+    #[test]
+    fn short_match_guard_rejects_incidental_overlap() {
+        // 70% Levenshtein similarity, but the longest common run is only 3
+        // characters (guard needs 5 for a 10-char signature), so the pair is
+        // treated as unrelated.
+        let a = "4096:ABCDEFGHIJ:ABCDEFGHIJ";
+        let b = "4096:XBCDYFGHZJ:XBCDYFGHZJ";
+        assert!((normalized_similarity("ABCDEFGHIJ", "XBCDYFGHZJ") - 70.0).abs() < 1e-9);
+        assert!(!has_common_substring("ABCDEFGHIJ", "XBCDYFGHZJ", 5));
+        assert_eq!(compare_ctps_hashes(a, b), 0.0);
+
+        // A genuine edit that keeps a long shared run still matches.
+        let c = "4096:ABCDEFGHIJ:ABCDEFGHIJ";
+        let d = "4096:ABCDEFGHIX:ABCDEFGHIX";
+        assert!((compare_ctps_hashes(c, d) - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn same_resolution_uses_both_signature_levels() {
+        // b-signatures differ, 2b-signatures match: the 2b alignment must win.
+        let a = "4096:AAAAAAAA:CCCCCCCC:0000:0000";
+        let b = "4096:BBBBBBBB:CCCCCCCC:0000:0000";
+        assert_eq!(compare_ctps_hashes(a, b), 100.0);
+    }
+
+    #[test]
+    fn three_and_four_part_hashes_are_valid_and_compared() {
+        assert!(is_valid_ctps_hash("4096:ABCD:EFGH"));
+        assert!(is_valid_ctps_hash("4096:ABCD:EFGH:0123"));
+        assert!(is_valid_ctps_hash("4096:ABCD:EFGH:"));
+        assert!(is_valid_ctps_hash("4096:ABCD:EFGH:0123:0123"));
+        assert!(!is_valid_ctps_hash("4096:ABCD:EFGH:zzzz"));
+        assert!(!is_valid_ctps_hash("4096:ABCD:EFGH:0123:0123:0123"));
+        assert_eq!(compare_ctps_hashes("4096:ABCD:ABCD", "4096:ABCD:ABCD"), 100.0);
+        assert_eq!(compare_ctps_hashes("4096:ABCD:ABCD", "4096:ABCD:ABCD:0000"), 100.0);
+        assert_eq!(
+            compare_ctps_hashes("4096:EFGH:ABCD", "8192:ABCD:WXYZ"),
+            100.0,
+            "3-part finer hash: its 2b signature aligns with the coarser hash's b signature"
+        );
+        // Invalid characters are rejected instead of being silently truncated.
+        assert_eq!(compare_ctps_hashes("4096:AB!D:ABCD", "4096:ABCD:ABCD"), 0.0);
+    }
+
+    #[test]
+    fn repeated_zero_runs_do_not_collapse_the_signature() {
+        // 100 random header bytes + 65,436 zero bytes, two variants differing
+        // in the header: previously both collapsed to one chunk and scored 20%.
+        let mut header_a = vec![0u8; 100];
+        let mut header_b = vec![0u8; 100];
+        let mut x: u64 = 0x1234_5678_9abc_def0;
+        for i in 0..100 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            header_a[i] = (x >> 33) as u8;
+            header_b[i] = header_a[i];
+        }
+        header_b[17] ^= 0x5a;
+        let mut data_a = header_a.clone();
+        data_a.resize(65_536, 0u8);
+        let mut data_b = header_b;
+        data_b.resize(65_536, 0u8);
+
+        let hash_a = ctps_fuzzy_hash_stream(&mut &data_a[..], data_a.len() as u64).unwrap();
+        let hash_b = ctps_fuzzy_hash_stream(&mut &data_b[..], data_b.len() as u64).unwrap();
+        let score = compare_ctps_hashes(&hash_a, &hash_b);
+        assert!(score > 70.0, "99.85%-identical zero-padded files scored {score:.2}% ({hash_a} vs {hash_b})");
+
+        let sig_len = hash_a.split(':').nth(1).unwrap().chars().count();
+        assert!(sig_len >= 4, "64 KiB of zeros must not collapse to a single chunk (sig={hash_a})");
+        assert!(sig_len <= MAX_SIGNATURE_LEN);
+    }
+
+    #[test]
+    fn constant_byte_files_are_bounded_and_distinguishable() {
+        for byte in [0x00u8, 0x20, 0xff] {
+            let data = vec![byte; 65_536];
+            let hash = ctps_fuzzy_hash_stream(&mut &data[..], data.len() as u64).unwrap();
+            let sig_len = hash.split(':').nth(1).unwrap().chars().count();
+            assert!(
+                (2..=MAX_SIGNATURE_LEN).contains(&sig_len),
+                "constant {byte:#04x} file produced {sig_len} chunks ({hash})"
+            );
+        }
+        let zero = vec![0u8; 65_536];
+        let space = vec![0x20u8; 65_536];
+        let hz = ctps_fuzzy_hash_stream(&mut &zero[..], zero.len() as u64).unwrap();
+        let hs = ctps_fuzzy_hash_stream(&mut &space[..], space.len() as u64).unwrap();
+        assert_ne!(hz, hs);
+    }
+
+    #[test]
+    fn block_size_grows_past_the_old_four_megabyte_cap_for_huge_files() {
+        // A 400 MiB file needs b = 8 MiB so 64 chunks still cover it; the old
+        // 4 MiB cap would have dumped the tail into the last character.
+        let total: u64 = 400 * 1024 * 1024;
+        assert_eq!(choose_block_size(total), 8 * 1024 * 1024);
+        assert_eq!(choose_block_size(65_536), 1024);
+        assert_eq!(choose_block_size(1), 4);
     }
 
     #[test]
@@ -1065,8 +1428,10 @@ mod tests {
     #[test]
     fn compare_rejects_malformed_and_out_of_range_inputs() {
         assert_eq!(compare_ctps_hashes("", ""), 0.0);
-        assert_eq!(compare_ctps_hashes("4096:a:b", "4096:a:b:c"), 0.0);
-        assert_eq!(compare_ctps_hashes("4096:a:b:c", "4096:a:b"), 0.0);
+        assert_eq!(compare_ctps_hashes("4096:a:b", "4096:a:b:z"), 0.0, "non-hex entropy is rejected");
+        assert_eq!(compare_ctps_hashes("4096:a:b:z", "4096:a:b"), 0.0);
+        assert_eq!(compare_ctps_hashes("4096:a:b", "4096:a:b"), 100.0, "3-part hashes are valid");
+        assert_eq!(compare_ctps_hashes("4096:a:b", "4096:a:b:c"), 100.0, "optional entropy segment");
         assert_eq!(compare_ctps_hashes("3:a:b:c", "3:a:b:c"), 0.0, "b must be at least 4");
         assert_eq!(compare_ctps_hashes("6:a:b:c", "6:a:b:c"), 0.0, "b must be a power of two");
         assert_eq!(compare_ctps_hashes("x:a:b:c", "4:a:b:c"), 0.0);

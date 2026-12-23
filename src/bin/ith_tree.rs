@@ -1,3 +1,4 @@
+use core::sync::atomic::compiler_fence;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -17,35 +18,86 @@ const DOMAIN_INTERNAL_ODD: u8 = 0x02;
 const DOMAIN_ROOT_FINAL: u8 = 0x03;
 
 const COLOR_RESET: &str = "\x1b[0m";
-const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_RED: &str = "\x1b[31m";
+const COLOR_YELLOW: &str = "\x1b[33m";
 
-#[cfg(unix)]
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(unix)]
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const O_NONBLOCK: i32 = 0x0004;
-
-#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64"))))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_CLOEXEC: i32 = 0o2000000;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0x01000000;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
-const O_CLOEXEC: i32 = 0x00100000;
+// ── Verified platform open flags ────────────────────────────────────────────
+// Raw O_* values differ between ABIs; they are only passed where verified.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "arm",
+        target_arch = "aarch64"
+    )
+))]
+const UNIX_OPEN_FLAGS: Option<i32> = {
+    const O_NONBLOCK: i32 = 0o4000;
+    const O_CLOEXEC: i32 = 0o2000000;
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    Some(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+};
+#[cfg(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004 | 0x0100_0000);
+#[cfg(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004 | 0x0010_0000);
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    )),
+    not(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+const UNIX_OPEN_FLAGS: Option<i32> = None;
 
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+// ── Volatile zeroization ────────────────────────────────────────────────────
+
+#[allow(unsafe_code)]
+fn volatile_zero_u64_slice(slice: &mut [u64]) {
+    for lane in slice.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(lane, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[allow(unsafe_code)]
+fn volatile_zero_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// A heap buffer whose storage is wiped with volatile writes on drop.
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        volatile_zero_bytes(&mut self.0);
+    }
+}
 
 fn sanitize_display(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -89,9 +141,9 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    {
+    if let Some(flags) = UNIX_OPEN_FLAGS {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        opts.custom_flags(flags);
     }
     #[cfg(windows)]
     {
@@ -120,31 +172,20 @@ fn open_regular_file_no_follow(file_path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SpongeConfig {
-    pub capacity_bits: usize,
-    pub rate_words: usize,
-    pub block_size_bytes: usize,
-}
+/// Standard Keccak-f[1600] parameters. The tree engine uses the same vetted
+/// permutation as the default `ith_hash` engine (FIPS 202 theta/rho/pi/chi/iota
+/// with the standard 24 round constants); it no longer defines its own
+/// 25-lane chi/iota variant.
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+];
 
-impl SpongeConfig {
-        pub fn standard() -> Self {
-        Self {
-            capacity_bits: 1024,
-            rate_words: 9,
-            block_size_bytes: 72,
-        }
-    }
-
-        pub fn boosted() -> Self {
-        Self {
-            capacity_bits: 1536,
-            rate_words: 1,
-            block_size_bytes: 8,
-        }
-    }
-}
-
+// Flat `i = x + 5*y` form of the standard Keccak rho offsets.
 const RHO_CONSTANTS: [u32; 25] = [
     0,  1,  62, 28, 27,
     36, 44, 6,  55, 20,
@@ -154,44 +195,64 @@ const RHO_CONSTANTS: [u32; 25] = [
 ];
 
 fn permute_state(state: &mut [u64; STATE_WORDS]) {
-    for round in 1..=24u32 {
-        let mut c_parity = [0u64; 5];
-        for i in 0..5 {
-            c_parity[i] = state[i] ^ state[i + 5] ^ state[i + 10] ^ state[i + 15] ^ state[i + 20];
+    let mut c_parity = [0u64; 5];
+    let mut b = [0u64; STATE_WORDS];
+
+    for round in 0..24usize {
+        // theta
+        for x in 0..5 {
+            c_parity[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
         }
-        for i in 0..5 {
-            let m_mix = c_parity[(i + 4) % 5] ^ c_parity[(i + 1) % 5].rotate_left(1);
-            for j in 0..5 {
-                state[i + j * 5] ^= m_mix;
+        for x in 0..5 {
+            let m_mix = c_parity[(x + 4) % 5] ^ c_parity[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                state[x + 5 * y] ^= m_mix;
             }
         }
 
-        let mut advanced_state = [0u64; STATE_WORDS];
+        // rho + pi: B[y][2x + 3y] = rot(A[x][y], r[x][y])
         for i in 0..STATE_WORDS {
             let x = i % 5;
             let y = i / 5;
             let new_x = y;
             let new_y = (2 * x + 3 * y) % 5;
-            let target_index = new_x + 5 * new_y;
-            advanced_state[target_index] = state[i].rotate_left(RHO_CONSTANTS[i]);
+            b[new_x + 5 * new_y] = state[i].rotate_left(RHO_CONSTANTS[i]);
         }
-        *state = advanced_state;
 
-        let mut chi_state = [0u64; STATE_WORDS];
-        for i in 0..STATE_WORDS {
-            let s1 = state[(i + 1) % STATE_WORDS];
-            let s2 = state[(i + 2) % STATE_WORDS];
-            chi_state[i] = state[i] ^ ((!s1) & s2);
+        // chi, row-wise over the five 5-lane rows
+        for y in 0..5 {
+            for x in 0..5 {
+                state[x + 5 * y] =
+                    b[x + 5 * y] ^ ((!b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
+            }
         }
-        *state = chi_state;
 
-        let r = round as u64;
-        let base_constant = 0x9e3779b97f4a7c15u64.rotate_left(round) ^ (r << 48) ^ (!r);
-        for i in 0..STATE_WORDS {
-            let unique_word_salt = (i as u64)
-                .wrapping_mul(0xbf58476d1ce4e5b9u64)
-                .rotate_left(i as u32);
-            state[i] ^= base_constant ^ unique_word_salt;
+        // iota
+        state[0] ^= KECCAK_RC[round];
+    }
+
+    volatile_zero_u64_slice(&mut c_parity);
+    volatile_zero_u64_slice(&mut b);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpongeConfig {
+    pub capacity_bits: usize,
+    pub rate_words: usize,
+    pub block_size_bytes: usize,
+}
+
+impl SpongeConfig {
+    /// 1024-bit capacity, 576-bit rate. For the 256-bit (32-byte) digest this
+    /// engine squeezes, `c = 1024` already exceeds every bound: collision
+    /// security is fixed by the 128-bit output bound and preimage security by
+    /// the 256-bit output bound. Raising the capacity to 1536 bits (the old
+    /// `/boostc` mode, r = 64 bits) only costs ~9x the permutations.
+    pub fn standard() -> Self {
+        Self {
+            capacity_bits: 1024,
+            rate_words: 9,
+            block_size_bytes: 72,
         }
     }
 }
@@ -244,17 +305,21 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
 
         if b_len == block_size {
             absorb_block(&mut state, &block_data[..block_size], rate_words);
+            volatile_zero_bytes(&mut block_data);
         } else {
             block_data[b_len] |= 0x01;
 
             if b_len < block_size - 1 {
                 block_data[block_size - 1] |= 0x80;
                 absorb_block(&mut state, &block_data[..block_size], rate_words);
+                volatile_zero_bytes(&mut block_data);
             } else {
                 absorb_block(&mut state, &block_data[..block_size], rate_words);
+                volatile_zero_bytes(&mut block_data);
                 let mut final_block = [0u8; MAX_BLOCK_BYTES];
                 final_block[block_size - 1] |= 0x80;
                 absorb_block(&mut state, &final_block[..block_size], rate_words);
+                volatile_zero_bytes(&mut final_block);
             }
             break;
         }
@@ -278,6 +343,7 @@ fn hash_with_domain(prefix: u8, payload: &[u8], config: SpongeConfig) -> [u8; 32
         }
     }
 
+    volatile_zero_u64_slice(&mut state);
     out
 }
 
@@ -289,7 +355,9 @@ fn hash_internal_node(
     let mut combined = [0u8; 64];
     combined[..32].copy_from_slice(data1);
     combined[32..64].copy_from_slice(data2);
-    hash_with_domain(DOMAIN_INTERNAL_PAIR, &combined, config)
+    let out = hash_with_domain(DOMAIN_INTERNAL_PAIR, &combined, config);
+    volatile_zero_bytes(&mut combined);
+    out
 }
 
 fn hash_odd_node(data: &[u8; 32], config: SpongeConfig) -> [u8; 32] {
@@ -310,8 +378,15 @@ fn finalize_root_hash(
     payload[..32].copy_from_slice(tree_root);
     payload[32..40].copy_from_slice(&file_size.to_le_bytes());
     payload[40..48].copy_from_slice(&total_chunks.to_le_bytes());
-    hash_with_domain(DOMAIN_ROOT_FINAL, &payload, config)
+    let out = hash_with_domain(DOMAIN_ROOT_FINAL, &payload, config);
+    volatile_zero_bytes(&mut payload);
+    out
 }
+
+// Only used on targets without positioned reads; serializes seek+read so
+// workers sharing one handle cannot interleave file offsets.
+#[cfg(not(any(unix, windows)))]
+static FALLBACK_SEEK_LOCK: Mutex<()> = Mutex::new(());
 
 fn read_chunk_exact(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     let mut total_read = 0;
@@ -333,6 +408,9 @@ fn read_chunk_exact(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> 
         #[cfg(not(any(unix, windows)))]
         let read = {
             use std::io::{Read, Seek, SeekFrom};
+            let _guard = FALLBACK_SEEK_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut f = file;
             f.seek(SeekFrom::Start(pos))
                 .and_then(|_| Read::read(&mut f, &mut buf[total_read..]))
@@ -402,7 +480,8 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
         let abort_clone = Arc::clone(&abort_flag);
 
         let handle = thread::spawn(move || -> io::Result<()> {
-            let mut local_buf = vec![0u8; CHUNK_SIZE_1MB];
+            // Zeroized on every exit path (normal, abort, I/O error, poison).
+            let mut local_buf = ZeroizingBytes(vec![0u8; CHUNK_SIZE_1MB]);
 
             loop {
                 if abort_clone.load(Ordering::Relaxed) {
@@ -419,13 +498,13 @@ pub fn compute_merkle_tree_root<P: AsRef<Path>>(
                     std::cmp::min(CHUNK_SIZE_1MB as u64, file_size - offset) as usize;
 
                 if let Err(e) =
-                    read_chunk_exact(&file_clone, offset, &mut local_buf[..expected_bytes])
+                    read_chunk_exact(&file_clone, offset, &mut local_buf.0[..expected_bytes])
                 {
                     abort_clone.store(true, Ordering::Relaxed);
                     return Err(e);
                 }
 
-                let chunk_hash = hash_leaf_chunk(&local_buf[..expected_bytes], config);
+                let chunk_hash = hash_leaf_chunk(&local_buf.0[..expected_bytes], config);
                 let mut l = leaves_clone
                     .lock()
                     .map_err(|_| io::Error::new(ErrorKind::Other, "leaves mutex poisoned"))?;
@@ -494,9 +573,11 @@ pub fn run_mode(args: &[OsString]) {
     let raw_args: Vec<OsString> = args.iter().skip(1).cloned().collect();
     if raw_args.is_empty() {
         println!("--- ITH-Tree: Parallel Merkle Tree Engine ---");
-        println!("Usage:  ith_tree [/boostc] <file_path>");
+        println!("Usage:  ith_tree [--] <file_path>");
         println!("Flags:");
-        println!("  /boostc   Boost sponge capacity (c) from 1024 bits to 1536 bits (rate = 64 bits)");
+        println!("  /boostc   Deprecated and ignored: the 1024-bit capacity is already optimal");
+        println!("            for the 256-bit digest this engine produces");
+        println!("  --        End of flags");
         return;
     }
 
@@ -528,27 +609,31 @@ pub fn run_mode(args: &[OsString]) {
         }
     };
 
-    if !file_path.exists() {
-        eprintln!(
-            "{}Error: file not found: {}{}",
-            COLOR_RED,
-            sanitize_path(&file_path),
-            COLOR_RESET
-        );
-        std::process::exit(1);
+    // `Path::exists()` follows symlinks, so a dangling symlink would be
+    // reported as "file not found" instead of the symlink refusal below.
+    // Only a genuine NotFound short-circuits; everything else (including a
+    // dangling symlink) is classified by `compute_merkle_tree_root`.
+    match fs::symlink_metadata(&file_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            eprintln!(
+                "{}Error: file not found: {}{}",
+                COLOR_RED,
+                sanitize_path(&file_path),
+                COLOR_RESET
+            );
+            std::process::exit(1);
+        }
+        _ => {}
     }
 
-    let config = if boost_c {
+    if boost_c {
         eprintln!(
-            "{}[Mode: Boosted Capacity | c = 1536 bits, r = 64 bits]{}",
-            COLOR_GREEN, COLOR_RESET
+            "{}[Note: /boostc is ignored - the standard 1024-bit capacity already exceeds the bound for a 256-bit digest]{}",
+            COLOR_YELLOW, COLOR_RESET
         );
-        SpongeConfig::boosted()
-    } else {
-        SpongeConfig::standard()
-    };
+    }
 
-    match compute_merkle_tree_root(&file_path, config) {
+    match compute_merkle_tree_root(&file_path, SpongeConfig::standard()) {
         Ok(root_hash) => println!("{}", root_hash),
         Err(e) => {
             eprintln!(
@@ -581,7 +666,7 @@ fn single_target_path(args: &[OsString]) -> Result<PathBuf, String> {
         _ => args,
     };
     let Some(first) = args.first() else {
-        return Err("no file path provided. Usage: ith_tree [/boostc] [--] <file_path>".to_string());
+        return Err("no file path provided. Usage: ith_tree [--] <file_path>".to_string());
     };
     if args.len() > 1 {
         let mut joined = OsString::new();
@@ -604,13 +689,15 @@ fn single_target_path(args: &[OsString]) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    const PERMUTED_ZERO_STATE: &str = "5c546ebb749f6c27a324e8aca21b9ed1078e00d122526817392d26968a4aa0f55f6d59ccfe529ad1cd4fbf0d3437179d9495b4d78dec47a8c29823311fb59ceba3eab449ad05c5ba15d310ec69ac80b5c2196a1f381eca870f9a4e3a9594d171c743b013ebb531c1313cb8ac946ee5ff84b29238ee00ea4bca7f0bbc332275a9682e70f24e49d7a4f083f4430e933c6b055252fddaced9a968012368eff368b80d05d3138899432406bfb28f369549bb90950946963e4f7ec212578801e5dc4f77eabd4eafde5f0f";
+    // Standard Keccak-f[1600] zero state, cross-checked against an independent
+    // Python implementation (which is itself checked against hashlib SHA3-256).
+    const PERMUTED_ZERO_STATE: &str = "e7dde140798f25f18a47c033f9ccd584eea95aa61e2698d54d49806f304715bd57d05362054e288bd46f8e7f2da497ffc44746a4a0e5fe90762e19d60cda5b8c9c05191bf7a630ad64fc8fd0b75a933035d617233fa95aeb0321710d26e6a6a95f55cfdb167ca58126c84703cd31b8439f56a5111a2ff20161aed9215a63e505f270c98cf2febe641166c47b95703661cb0ed04f555a7cb8c832cf1c8ae83e8c14263aae22790c94e409c5a224f94118c26504e72635f5163ba1307fe944f67549a2ec5c7bfff1ea";
 
-    // Cross-checked against an independent Python model of this permutation and sponge.
-    const LEAF_ABC: &str = "8a305adce097e671f6a949c4cbb0578c076eeee70cb6f1fa2b1969c9f7233f33";
-    const PAIR_0_64: &str = "ac6dd48b64ab3824f98b2aa6dc65413cb987576aaf4f46639f15e8ca5e09f4fe";
-    const ODD_0_32: &str = "5236d3e7836fef6b9a3bc9bac9537a7ba4925fba6c0de6205349177454a78b7b";
-    const BOOSTED_ABC: &str = "ff2db65317ea3ff9728ee802b869919ebf4a295d68620c37b94e335aad173ca8";
+    // Digests produced by the independent Python model of this sponge.
+    const LEAF_ABC: &str = "fe1e7c5c0fb9e3d199b6ac7a848c6151a92a762a4efb3643ffb658da37c81eaa";
+    const PAIR_0_64: &str = "f043d35b8b25632ddba916d1526f39c2f179d9cb8bb9e270d11e18a27cb402f1";
+    const ODD_0_32: &str = "b7369f1977355997609f6df2004a547f9d4d42f2871c6a28257af5ef72c44b25";
+    const LEAF_EMPTY: &str = "40f0a44b4452c44baf401b49411f861caac716ba87be7d6894757f1114fcec44";
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
@@ -620,15 +707,13 @@ mod tests {
         let mut zero = [0u64; STATE_WORDS];
         permute_state(&mut zero);
         let got: String = zero.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{:02x}", b)).collect();
-        assert_eq!(got, PERMUTED_ZERO_STATE, "tree permutation diverges from the reference model");
+        assert_eq!(got, PERMUTED_ZERO_STATE, "tree permutation diverges from standard Keccak-f[1600]");
     }
 
     #[test]
     fn permutation_has_full_diffusion() {
         // Single-bit input differences must reach the 650..=950 band of the
-        // 1600-bit state after 24 rounds (observed mean ~797 over 1500 samples).
-        // The flat 25-cycle chi couples every lane, so this guard pins that it
-        // remains a permutation-grade mixing layer rather than a linear shuffle.
+        // 1600-bit state after 24 rounds (observed mean ~800 over 1600 samples).
         let mut lcg: u64 = 0x0F1E_2D3C_4B5A_6978;
         let mut next = || {
             lcg = lcg
@@ -669,10 +754,7 @@ mod tests {
         assert_eq!(hex(&hash_leaf_chunk(b"abc", cfg)), LEAF_ABC);
         assert_eq!(hex(&hash_with_domain(DOMAIN_INTERNAL_PAIR, &pair_payload, cfg)), PAIR_0_64);
         assert_eq!(hex(&hash_with_domain(DOMAIN_INTERNAL_ODD, &odd_payload, cfg)), ODD_0_32);
-        assert_eq!(
-            hex(&hash_with_domain(DOMAIN_LEAF, b"abc", SpongeConfig::boosted())),
-            BOOSTED_ABC
-        );
+        assert_eq!(hex(&hash_leaf_chunk(b"", cfg)), LEAF_EMPTY);
     }
 
     #[test]
@@ -705,9 +787,14 @@ mod tests {
             rate_words: 9,
             block_size_bytes: 4,
         };
+        let clamped_tiny = SpongeConfig {
+            capacity_bits: 1024,
+            rate_words: 1,
+            block_size_bytes: 8,
+        };
         assert_eq!(
             hash_with_domain(DOMAIN_LEAF, b"clamp", tiny_block),
-            hash_with_domain(DOMAIN_LEAF, b"clamp", SpongeConfig::boosted())
+            hash_with_domain(DOMAIN_LEAF, b"clamp", clamped_tiny)
         );
     }
 
@@ -741,6 +828,4 @@ mod tests {
 
         assert!(single_target_path(&[]).is_err());
     }
-
 }
-

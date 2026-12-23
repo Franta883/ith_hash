@@ -1,5 +1,6 @@
-//! ITH-XOF hash engine: 3D Keccak-f[1600] sponge with scoped `unsafe` confined to two
-//! audited boundaries (volatile zeroization, filesystem TOCTOU pinning).
+//! ITH-XOF hash engine: Keccak-f[1600] sponge over a 5x5 lane array, with scoped
+//! `unsafe` confined to two audited boundaries (volatile zeroization, filesystem
+//! TOCTOU pinning).
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::fmt;
@@ -82,11 +83,89 @@ const KECCAK_RHO: [[u32; 5]; 5] = [
     [27, 20, 39,  8, 14],
 ];
 
+// ── Verified platform open flags ────────────────────────────────────────────
+// `custom_flags` passes raw kernel O_* values, which differ between ABIs
+// (32-bit ARM uses 0o100000 for O_NOFOLLOW, x86_64 uses 0o400000). They are
+// only supplied on platforms whose values are verified; elsewhere the open
+// falls back to the descriptor checks instead of guessing flags.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "arm",
+        target_arch = "aarch64"
+    )
+))]
+const UNIX_OPEN_FLAGS: Option<i32> = {
+    const O_NONBLOCK: i32 = 0o4000;
+    const O_CLOEXEC: i32 = 0o2000000;
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    Some(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+};
+#[cfg(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004 | 0x0100_0000);
+#[cfg(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const UNIX_OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004 | 0x0010_0000);
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    )),
+    not(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(target_os = "freebsd", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+const UNIX_OPEN_FLAGS: Option<i32> = None;
+
+// POSIX file-type bits (identical on Linux, macOS and the BSDs).
 #[cfg(unix)]
+const S_IFMT: u32 = 0o170000;
+#[cfg(unix)]
+const S_IFIFO: u32 = 0o010000;
+#[cfg(unix)]
+const S_IFCHR: u32 = 0o020000;
+#[cfg(unix)]
+const S_IFDIR: u32 = 0o040000;
+#[cfg(unix)]
+const S_IFBLK: u32 = 0o060000;
+#[cfg(unix)]
+const S_IFREG: u32 = 0o100000;
+#[cfg(unix)]
+const S_IFLNK: u32 = 0o120000;
+#[cfg(unix)]
+const S_IFSOCK: u32 = 0o140000;
+
+// Raw `fstatat`/`openat`/`getdents64` FFI is only compiled for ABIs whose
+// `struct stat` layout and `O_*` flag values are verified: 64-bit Linux
+// x86_64 (its own layout), aarch64/riscv64 (asm-generic 64-bit layout) and
+// macOS. Other Unix targets use the safe std fallback walk below instead of a
+// guessed ABI, which is what caused the 32-bit ARM / ppc64 / s390x UB.
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 #[allow(non_camel_case_types, dead_code)]
 mod libc {
     pub type c_int = std::os::raw::c_int;
     pub type c_char = std::os::raw::c_char;
+    pub type c_long = std::os::raw::c_long;
 
     pub const O_RDONLY: c_int = 0;
 
@@ -118,6 +197,12 @@ mod libc {
     pub const AT_FDCWD: c_int = -100;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const F_DUPFD_CLOEXEC: c_int = 1030;
+    /// Linux `getdents64` syscall number for the verified 64-bit targets
+    /// (x86_64 = 217; aarch64 and riscv64 share the asm-generic number 61).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const SYS_GETDENTS64: c_long = if cfg!(target_arch = "x86_64") { 217 } else { 61 };
 
     #[cfg(target_os = "macos")]
     pub const O_NONBLOCK: c_int = 0x0004;
@@ -131,28 +216,8 @@ mod libc {
     pub const AT_FDCWD: c_int = -2;
     #[cfg(target_os = "macos")]
     pub const AT_SYMLINK_NOFOLLOW: c_int = 0x0020;
-
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub const O_NONBLOCK: c_int = 0x0004;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub const O_DIRECTORY: c_int = 0x00020000;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub const O_CLOEXEC: c_int = 0x00100000;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub const AT_FDCWD: c_int = -100;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub const AT_SYMLINK_NOFOLLOW: c_int = 0x0200;
-
-    pub const S_IFMT: u32 = 0o170000;
-    pub const S_IFIFO: u32 = 0o010000;
-    pub const S_IFCHR: u32 = 0o020000;
-    pub const S_IFDIR: u32 = 0o040000;
-    pub const S_IFBLK: u32 = 0o060000;
-    pub const S_IFREG: u32 = 0o100000;
-    pub const S_IFLNK: u32 = 0o120000;
-    pub const S_IFSOCK: u32 = 0o140000;
+    #[cfg(target_os = "macos")]
+    pub const F_DUPFD_CLOEXEC: c_int = 67;
 
     #[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"))]
     #[repr(C)]
@@ -179,7 +244,7 @@ mod libc {
 
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
-        not(target_arch = "x86_64")
+        any(target_arch = "aarch64", target_arch = "riscv64")
     ))]
     #[repr(C)]
     pub struct stat {
@@ -240,7 +305,9 @@ mod libc {
             buf: *mut c_char,
             bufsiz: usize,
         ) -> isize;
-        pub fn dup(oldfd: c_int) -> c_int;
+        pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn syscall(num: c_long, ...) -> c_long;
 
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         #[cfg_attr(
@@ -500,6 +567,11 @@ fn permute_state(state: &mut [[u64; 5]; 5]) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
+    /// r=64 bit, c=1536 bit. Nine permutations per 72 bytes of input instead of
+    /// one: only worth it for output lengths above 512 bits, where the sponge
+    /// bound min(2^(c/2), 2^(n/2)) becomes capacity-limited. At the default
+    /// 512-bit digest both profiles are fixed by c >= 2n, so `Paranoid` buys
+    /// collision margin only by spending ~9x the permutations.
     Paranoid,
     Standard,
 }
@@ -667,6 +739,11 @@ impl IthHasher {
 
     fn finalize_absorb(&mut self) {
         let pad_len = self.rate_bytes - self.buf_len;
+        // `buf_len` is flushed as soon as it reaches `rate_bytes`, so `pad_len`
+        // is always at least 1 and the `else` arm's `buf_len + 1 .. rate_bytes - 1`
+        // range is never inverted. A single free byte folds both pad bits into it
+        // (suffix | 0x80); otherwise they go in separate bytes, as pad10*1 requires.
+        debug_assert!(pad_len >= 1, "rate block must never be full when finalizing");
         if pad_len == 1 {
             self.buffer[self.buf_len] = self.domain_suffix | 0x80;
         } else {
@@ -779,11 +856,13 @@ fn read_full<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> io::Result<usi
 fn open_regular_file_no_follow(path: &Path) -> io::Result<(File, fs::Metadata)> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        if let Some(flags) = UNIX_OPEN_FLAGS {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(flags);
+        }
+        let file = opts.open(path)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(
@@ -935,7 +1014,19 @@ fn hash_directory(
     let digest = if merkle {
         compute_merkle_root(profile, leaf_hashes, char_len)
     } else {
-        let mut manifest = format!(
+        // Reserve the exact final size up front: `String` growth would free
+        // intermediate buffers without zeroing them, and the manifest is treated
+        // as sensitive material (it is wrapped in ZeroizingString below).
+        use std::fmt::Write as _;
+        let header_capacity = 128usize;
+        let leaf_capacity: usize = leaf_hashes
+            .iter()
+            .map(|h| h.len().saturating_add(1))
+            .sum();
+        let mut manifest =
+            String::with_capacity(header_capacity.saturating_add(leaf_capacity));
+        let _ = write!(
+            manifest,
             "MANIFEST:{}:{}:{}:{}:{}\n",
             stats.file_count, stats.dir_count, stats.symlink_count, stats.special_count, stats.total_size
         );
@@ -943,6 +1034,8 @@ fn hash_directory(
             manifest.push_str(h.as_str());
             manifest.push('\n');
         }
+        // The reserved capacity exceeds the longest possible header (114 bytes),
+        // so the buffer never reallocates and no unzeroed copy is left behind.
         let manifest_zeroizing = ZeroizingString::new(manifest);
         hash_domain_bytes_xof(
             profile,
@@ -968,6 +1061,9 @@ fn encode_path_components(path: &Path, out: &mut Vec<u8>) {
     }
 }
 
+// Used by the safe (non-FFI) directory walk; on verified Unix targets that walk
+// is compiled out in favour of the pinned fstatat/openat path.
+#[allow(dead_code)]
 fn special_file_type_label(
     #[cfg_attr(not(unix), allow(unused_variables))] ft: &fs::FileType,
 ) -> &'static str {
@@ -991,12 +1087,13 @@ fn special_file_type_label(
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn special_mode_type_label(st_mode: u32) -> &'static str {
-    match st_mode & libc::S_IFMT {
-        libc::S_IFIFO => "fifo",
-        libc::S_IFSOCK => "socket",
-        libc::S_IFBLK => "block_device",
-        libc::S_IFCHR => "char_device",
+    match st_mode & S_IFMT {
+        S_IFIFO => "fifo",
+        S_IFSOCK => "socket",
+        S_IFBLK => "block_device",
+        S_IFCHR => "char_device",
         _ => "other",
     }
 }
@@ -1019,6 +1116,7 @@ fn metadata_mode_or_attributes(meta: &fs::Metadata) -> u32 {
     }
 }
 
+#[allow(dead_code)]
 fn metadata_special_rdev(
     #[cfg_attr(not(unix), allow(unused_variables))] meta: &fs::Metadata,
     #[cfg_attr(not(unix), allow(unused_variables))] ft: &fs::FileType,
@@ -1041,7 +1139,16 @@ struct DirStats {
     total_size: u64,
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 #[allow(unsafe_code)]
 fn open_dir_at(dir_fd: libc::c_int, path_os: & std::ffi::OsStr) -> io::Result<(File, fs::Metadata)> {
     use std::ffi::CString;
@@ -1076,7 +1183,16 @@ fn open_dir_at(dir_fd: libc::c_int, path_os: & std::ffi::OsStr) -> io::Result<(F
     Ok((file, meta))
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 #[allow(unsafe_code)]
 fn open_regular_file_at(
     dir_fd: libc::c_int,
@@ -1114,7 +1230,16 @@ fn open_regular_file_at(
     Ok((file, meta))
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 #[allow(unsafe_code)]
 fn read_link_at(dir_fd: libc::c_int, name_c: &std::ffi::CStr) -> io::Result<OsString> {
     use std::os::unix::ffi::OsStringExt;
@@ -1148,26 +1273,46 @@ fn read_link_at(dir_fd: libc::c_int, name_c: &std::ffi::CStr) -> io::Result<OsSt
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 #[allow(unsafe_code)]
 fn list_pinned_dir_names(dir_file: &File, fallback_path: &Path) -> io::Result<Vec<OsString>> {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let raw_fd = dir_file.as_raw_fd();
-    let dup_fd = unsafe { libc::dup(raw_fd) };
+    // F_DUPFD_CLOEXEC duplicates without leaking the descriptor into children
+    // (plain `dup` clears FD_CLOEXEC on the new descriptor).
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd >= 0 {
         let dup_file = unsafe { File::from_raw_fd(dup_fd) };
-        let fd_path = format!("/dev/fd/{}", dup_file.as_raw_fd());
-        if let Ok(rd) = fs::read_dir(&fd_path) {
-            let mut names = Vec::new();
-            for entry in rd {
-                names.push(entry?.file_name());
+        for prefix in ["/dev/fd/", "/proc/self/fd/"] {
+            let fd_path = format!("{}{}", prefix, dup_file.as_raw_fd());
+            if let Ok(rd) = fs::read_dir(&fd_path) {
+                let mut names = Vec::new();
+                for entry in rd {
+                    names.push(entry?.file_name());
+                }
+                return Ok(names);
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(names) = list_dir_names_via_getdents(&dup_file) {
             return Ok(names);
         }
     }
 
+    // Last resort (macOS without /dev/fd): path-based enumeration guarded by an
+    // inode recheck. Every entry is still fstatat'ed and opened relative to the
+    // pinned descriptor, so a directory swap can at worst cause an error.
     let fd_meta = dir_file.metadata()?;
     let path_meta = fs::symlink_metadata(fallback_path)?;
     if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
@@ -1183,7 +1328,92 @@ fn list_pinned_dir_names(dir_file: &File, fallback_path: &Path) -> io::Result<Ve
     Ok(names)
 }
 
-#[cfg(unix)]
+/// Enumerate a directory with `getdents64(2)` on a descriptor opened relative
+/// to the pinned directory. Works in minimal chroots/containers that have
+/// neither `/dev/fd` nor `/proc`, without any path lookup.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(unsafe_code)]
+fn list_dir_names_via_getdents(dir_file: &File) -> io::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let raw_fd = dir_file.as_raw_fd();
+    let dot = b".\0";
+    // A fresh open file description: getdents64 advances its offset, which
+    // must not disturb the pinned descriptor used by fstatat/openat.
+    let fd = unsafe {
+        libc::openat(
+            raw_fd,
+            dot.as_ptr() as *const libc::c_char,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = unsafe { File::from_raw_fd(fd) };
+
+    let mut names = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_GETDENTS64,
+                handle.as_raw_fd() as libc::c_long,
+                buf.as_mut_ptr(),
+                buf.len() as libc::c_long,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + 19 <= n {
+            // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen;
+            // u8 d_type; char d_name[]; } — all verified targets are little-endian.
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 19 || off + reclen > n {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed getdents64 record",
+                ));
+            }
+            let field = &buf[off + 19..off + reclen];
+            let name_len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+            let name = &field[..name_len];
+            if name != b"." && name != b".." {
+                names.push(OsString::from_vec(name.to_vec()));
+            }
+            off += reclen;
+        }
+        if off != n {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated getdents64 record",
+            ));
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 enum UnixWorkItem {
     Dir {
         dir_file: Arc<File>,
@@ -1200,7 +1430,16 @@ enum UnixWorkItem {
     },
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+))]
 #[allow(unsafe_code)]
 fn collect_directory_entries(
     root_dir: &Path,
@@ -1296,10 +1535,10 @@ fn collect_directory_entries(
                     )
                 };
 
-                let file_kind = st_mode & libc::S_IFMT;
+                let file_kind = st_mode & S_IFMT;
                 let mut record = ZeroizingVec::with_capacity(256);
 
-                if file_kind == libc::S_IFLNK {
+                if file_kind == S_IFLNK {
                     stats.symlink_count += 1;
                     let target = read_link_at(parent_dir.as_raw_fd(), &c_name)?;
                     let target_bytes = target.as_encoded_bytes();
@@ -1318,7 +1557,7 @@ fn collect_directory_entries(
                         &record.0,
                         INTERNAL_HASH_HEX_LEN,
                     ));
-                } else if file_kind == libc::S_IFDIR {
+                } else if file_kind == S_IFDIR {
                     stats.dir_count += 1;
                     let (child_dir, child_meta) =
                         open_dir_at(parent_dir.as_raw_fd(), entry_name.as_os_str())?;
@@ -1358,7 +1597,7 @@ fn collect_directory_entries(
                         display_path,
                         depth: depth + 1,
                     });
-                } else if file_kind == libc::S_IFREG {
+                } else if file_kind == S_IFREG {
                     stats.file_count += 1;
                     let (mut child_file, child_meta) =
                         open_regular_file_at(parent_dir.as_raw_fd(), &c_name, st_dev, st_ino)?;
@@ -1385,11 +1624,10 @@ fn collect_directory_entries(
                     ));
                 } else {
                     stats.special_count += 1;
-                    let kind_label = if let Ok(sym_meta) = fs::symlink_metadata(&display_path) {
-                        special_file_type_label(&sym_meta.file_type())
-                    } else {
-                        special_mode_type_label(st_mode)
-                    };
+                    // Derive the label from the already-pinned fstatat result;
+                    // a fresh path lookup here would reintroduce a TOCTOU race
+                    // into the hashed record.
+                    let kind_label = special_mode_type_label(st_mode);
 
                     eprintln!(
                         "{}Warning: special file ({}) encountered at '{}'{}",
@@ -1406,7 +1644,7 @@ fn collect_directory_entries(
                         .0
                         .extend_from_slice(&(kind_label.len() as u64).to_le_bytes());
                     record.0.extend_from_slice(kind_label.as_bytes());
-                    if file_kind == libc::S_IFBLK || file_kind == libc::S_IFCHR {
+                    if file_kind == S_IFBLK || file_kind == S_IFCHR {
                         record.0.extend_from_slice(b"RDEV:");
                         record.0.extend_from_slice(&st_rdev.to_le_bytes());
                     }
@@ -1463,13 +1701,31 @@ fn open_pinned_dir_windows(path: &Path) -> io::Result<(File, u32)> {
     Ok((dir_handle, info.dw_file_attributes))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+)))]
 enum WorkItem {
     Dir { path: PathBuf, depth: usize },
     Entry { entry: fs::DirEntry, depth: usize },
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(
+    unix,
+    any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    )
+)))]
 fn collect_directory_entries(
     root_dir: &Path,
     profile: Profile,
@@ -1620,6 +1876,18 @@ fn collect_directory_entries(
     Ok(())
 }
 
+/// Concatenate pieces into a single exact-capacity allocation wrapped in
+/// `ZeroizingString`, so the intermediate growth of `format!` never leaves an
+/// unzeroed copy of hashed material on the heap.
+fn zeroizing_join(parts: &[&str]) -> ZeroizingString {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = String::with_capacity(total);
+    for part in parts {
+        out.push_str(part);
+    }
+    ZeroizingString::new(out)
+}
+
 fn compute_merkle_root(
     profile: Profile,
     hashes: Vec<ZeroizingString>,
@@ -1638,7 +1906,7 @@ fn compute_merkle_root(
     let mut current_level: Vec<ZeroizingString> = hashes
         .into_iter()
         .map(|entry_hash| {
-            let leaf_payload = ZeroizingString::new(format!("LEAF:{}", entry_hash.as_str()));
+            let leaf_payload = zeroizing_join(&["LEAF:", entry_hash.as_str()]);
             hash_domain_bytes_xof(
                 profile,
                 OBJ_DOMAIN_MERKLE_LEAF,
@@ -1648,17 +1916,23 @@ fn compute_merkle_root(
         })
         .collect();
 
+    let leaf_count_text = ZeroizingString::new(leaf_count.to_string());
+
     if current_level.len() == 1 {
         let single = current_level.remove(0);
-        let single_combined = ZeroizingString::new(format!("NODE_ODD:{}", single.as_str()));
+        let single_combined = zeroizing_join(&["NODE_ODD:", single.as_str()]);
         let single_node = hash_domain_bytes_xof(
             profile,
             OBJ_DOMAIN_MERKLE_NODE,
             single_combined.as_bytes(),
             INTERNAL_HASH_HEX_LEN,
         );
-        let root_payload =
-            ZeroizingString::new(format!("ROOT_FINAL:{}:{}", leaf_count, single_node.as_str()));
+        let root_payload = zeroizing_join(&[
+            "ROOT_FINAL:",
+            leaf_count_text.as_str(),
+            ":",
+            single_node.as_str(),
+        ]);
         return hash_domain_bytes_xof(
             profile,
             OBJ_DOMAIN_DIR_ROOT,
@@ -1672,7 +1946,7 @@ fn compute_merkle_root(
         for chunk in current_level.chunks(2) {
             if chunk.len() == 2 {
                 let combined =
-                    ZeroizingString::new(format!("NODE:{}:{}", chunk[0].as_str(), chunk[1].as_str()));
+                    zeroizing_join(&["NODE:", chunk[0].as_str(), ":", chunk[1].as_str()]);
                 next_level.push(hash_domain_bytes_xof(
                     profile,
                     OBJ_DOMAIN_MERKLE_NODE,
@@ -1680,7 +1954,7 @@ fn compute_merkle_root(
                     INTERNAL_HASH_HEX_LEN,
                 ));
             } else {
-                let combined = ZeroizingString::new(format!("NODE_ODD:{}", chunk[0].as_str()));
+                let combined = zeroizing_join(&["NODE_ODD:", chunk[0].as_str()]);
                 next_level.push(hash_domain_bytes_xof(
                     profile,
                     OBJ_DOMAIN_MERKLE_NODE,
@@ -1693,7 +1967,12 @@ fn compute_merkle_root(
     }
 
     let root = current_level.remove(0);
-    let root_payload = ZeroizingString::new(format!("ROOT_FINAL:{}:{}", leaf_count, root.as_str()));
+    let root_payload = zeroizing_join(&[
+        "ROOT_FINAL:",
+        leaf_count_text.as_str(),
+        ":",
+        root.as_str(),
+    ]);
     hash_domain_bytes_xof(
         profile,
         OBJ_DOMAIN_DIR_ROOT,
@@ -1727,7 +2006,7 @@ fn parse_prefixed_usize(
 }
 
 fn print_usage() {
-    println!("--- ITH-XOF Cryptographic Hash Engine (Hardened 3D Sponge) ---");
+    println!("--- ITH-XOF Cryptographic Hash Engine (Hardened Keccak Sponge) ---");
     println!("Usage:");
     println!("  ith_hash [flags] [--] <file_path> [output_length]");
     println!("  ith_hash [flags] /folder [/usemerkletree] [--] <dir_path> [output_length]");
@@ -1746,11 +2025,12 @@ fn print_usage() {
     println!("  ith_hash /fuzzy    [args] : CTPS fuzzy hash, /compare, /search");
     println!("  ith_hash /kdf      [args] : CM-KDFv2 memory-hard key derivation");
     println!("  ith_hash /metadata <binary> : PE/ELF structure report");
-    println!("  ith_hash /spectral [args] : spectral-entropy lattice hash");
+    println!("  ith_hash /spectral [args] : algebraic ring-sponge lattice hash");
     println!("  ith_hash /tree     [/boostc] <file> : Merkle tree root");
     println!();
     println!("Flags:");
     println!("  /paranoid | /standard : profile (default: /paranoid, c=1536, r=64; /standard: c=1024, r=576)");
+    println!("                          at the default 128-hex output both profiles share the same generic bound; /standard is ~8x faster");
     println!("  /folder               : hash directory contents");
     println!("  /usemerkletree        : compute Merkle root (requires /folder)");
     println!("  /check                : verify <path> against <expected_hash> (defaults strictly to {} chars unless /len:<N> is set)", INTERNAL_HASH_HEX_LEN);
@@ -1827,6 +2107,16 @@ fn ui_flag_requested(args: &[OsString]) -> bool {
         })
 }
 
+/// A second engine flag directly after `idx` is a conflicting engine selector.
+/// Once the selected engine's own arguments begin, later slash-prefixed tokens
+/// belong to that engine (e.g. `/fuzzy /search <hash> /tree`, where `/tree` is
+/// a directory, or `/fuzzy /search <hash> -- /tree`).
+fn consecutive_mode_flag<'a>(args: &'a [OsString], idx: usize) -> Option<&'a str> {
+    let next = args.get(idx + 1)?.to_str()?;
+    let lower = next.to_ascii_lowercase();
+    MODE_FLAGS.contains(&lower.as_str()).then_some(next)
+}
+
 /// Hand the rest of the command line to the selected engine. Returns `true` when an engine
 /// flag was present, so `main` never parses this binary's own arguments in that case.
 fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
@@ -1845,11 +2135,10 @@ fn dispatch_merged_mode(program: &std::ffi::OsStr, args: &[OsString]) -> bool {
     sub.extend_from_slice(&args[..idx]);
     sub.extend_from_slice(&args[idx + 1..]);
 
-    if let Some(second) = mode_flag_index(&sub) {
+    if let Some(second) = consecutive_mode_flag(args, idx) {
         eprintln!(
             "error: conflicting engines '{}' and '{}'; pass exactly one of /entropy, /fuzzy, /kdf, /metadata, /spectral, /tree",
-            flag,
-            sub[second].to_string_lossy()
+            flag, second
         );
         std::process::exit(2);
     }
@@ -2504,5 +2793,23 @@ mod tests {
         assert!(ui_flag_requested(&args));
         let args: Vec<OsString> = ["--", "/ui"].iter().map(OsString::from).collect();
         assert!(!ui_flag_requested(&args));
+
+        // Consecutive engine flags conflict, but a mode-looking argument after
+        // the engine's own arguments belongs to the engine.
+        let args: Vec<OsString> = ["/fuzzy", "/tree"].iter().map(OsString::from).collect();
+        assert_eq!(consecutive_mode_flag(&args, 0), Some("/tree"));
+        let args: Vec<OsString> = ["/fuzzy", "/search", "4:A:A:0:0", "/tree"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(mode_flag_index(&args), Some(0));
+        assert_eq!(consecutive_mode_flag(&args, 0), None);
+        let args: Vec<OsString> = ["/fuzzy", "--", "/tree"].iter().map(OsString::from).collect();
+        assert_eq!(consecutive_mode_flag(&args, 0), None);
+        let args: Vec<OsString> = ["file.bin", "/TREE", "/Fuzzy"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(consecutive_mode_flag(&args, 1), Some("/Fuzzy"));
     }
 }

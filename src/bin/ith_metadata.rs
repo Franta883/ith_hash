@@ -141,6 +141,9 @@ fn ru64b(b: &[u8], o: usize) -> Option<u64> {
 const MAX_SYM_LEN: usize = 1024 * 1024;
 
 const MAX_NAME_SCAN_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bounds on retained import/export entries, independent of file size.
+const MAX_IMPORT_ENTRIES: usize = 262_144;
+const MAX_EXPORT_ENTRIES: usize = 262_144;
 
 struct ScanBudget {
     remaining: usize,
@@ -170,13 +173,30 @@ impl ScanBudget {
 }
 
 fn read_cbytes_budgeted(b: &[u8], o: usize, budget: &mut ScanBudget) -> Option<Vec<u8>> {
-    let s = b.get(o..)?;
-    let limit = s.len().min(MAX_SYM_LEN);
-    let e = s[..limit].iter().position(|&c| c == 0)?;
-    if !budget.charge(e + 1) {
+    if budget.exhausted() {
         return None;
     }
-    Some(s[..e].to_vec())
+    let s = b.get(o..)?;
+    // Never inspect more bytes than the remaining budget: every byte scanned
+    // is charged, so a hostile unterminated string cannot be re-scanned for
+    // free once the budget is nearly spent.
+    let limit = s.len().min(MAX_SYM_LEN).min(budget.remaining);
+    if limit == 0 {
+        return None;
+    }
+    let window = &s[..limit];
+    match window.iter().position(|&c| c == 0) {
+        Some(e) => {
+            if !budget.charge(e + 1) {
+                return None;
+            }
+            Some(window[..e].to_vec())
+        }
+        None => {
+            let _ = budget.charge(limit);
+            None
+        }
+    }
 }
 
 fn slice(b: &[u8], off: u64, len: u64) -> Option<&[u8]> {
@@ -341,7 +361,10 @@ struct Findings {
     arch: String,
     imports: BTreeSet<ImportEntry>,
     exports: BTreeSet<Vec<u8>>,
-    sections: BTreeSet<SectionEntry>,
+    // A `Vec`, not a set: two byte-identical section headers are still two
+    // sections. Deriving `Ord` keeps the hashed order canonical, and the `sort`
+    // before returning makes it independent of header order in the file.
+    sections: Vec<SectionEntry>,
     comments: BTreeSet<Vec<u8>>,
     rdata_strings: BTreeSet<String>,
 }
@@ -360,51 +383,23 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
         (32, $o:expr_2021) => { if is_le { ru32(data, $o)? } else { ru32b(data, $o)? } };
         (64, $o:expr_2021) => { if is_le { ru64(data, $o)? } else { ru64b(data, $o)? } };
     }
+    // Fallible readers for loop bodies: a short read breaks the loop instead of
+    // aborting the whole parse via `?`.
+    let read_u32 = |o: usize| if is_le { ru32(data, o) } else { ru32b(data, o) };
+    let read_u64 = |o: usize| if is_le { ru64(data, o) } else { ru64b(data, o) };
 
     let e_machine = rd!(16, 18);
-
-    let (e_shoff, e_shentsize, e_shnum, e_shstrndx) = if is64 {
-        (rd!(64, 40), rd!(16, 58), rd!(16, 60), rd!(16, 62))
+    let (e_phoff, e_shoff, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx) = if is64 {
+        (
+            rd!(64, 32), rd!(64, 40), rd!(16, 54), rd!(16, 56),
+            rd!(16, 58), rd!(16, 60), rd!(16, 62),
+        )
     } else {
-        (rd!(32, 32) as u64, rd!(16, 46), rd!(16, 48), rd!(16, 50))
+        (
+            rd!(32, 28) as u64, rd!(32, 32) as u64, rd!(16, 42), rd!(16, 44),
+            rd!(16, 46), rd!(16, 48), rd!(16, 50),
+        )
     };
-    if e_shnum == 0 { return None; }
-
-    let shoff_usize = usize::try_from(e_shoff).ok()?;
-    let mut secs: Vec<(u32, u32, u64, u64, u64, u32, u64)> = Vec::with_capacity(e_shnum as usize);
-    for i in 0..e_shnum as usize {
-        let base = shoff_usize.checked_add(i.checked_mul(e_shentsize as usize)?)?;
-        let (n, t, o, sz, link, es, fl) = if is64 {
-            (
-                rd!(32, base),
-                rd!(32, base.checked_add(4)?),
-                rd!(64, base.checked_add(24)?),
-                rd!(64, base.checked_add(32)?),
-                rd!(32, base.checked_add(40)?),
-                rd!(64, base.checked_add(56)?),
-                rd!(64, base.checked_add(8)?),
-            )
-        } else {
-            (
-                rd!(32, base),
-                rd!(32, base.checked_add(4)?),
-                rd!(32, base.checked_add(16)?) as u64,
-                rd!(32, base.checked_add(20)?) as u64,
-                rd!(32, base.checked_add(24)?),
-                rd!(32, base.checked_add(36)?) as u64,
-                rd!(32, base.checked_add(8)?) as u64,
-            )
-        };
-        secs.push((n, t, o, sz, es, link, fl));
-    }
-
-    let shstrndx = e_shstrndx as usize;
-    let shstr_tab = secs.get(shstrndx)?;
-    let shstr_data = slice(data, shstr_tab.2, shstr_tab.3)?;
-    let mut budget = ScanBudget::new();
-    let names: Vec<Vec<u8>> = secs.iter()
-        .map(|s| read_cbytes_budgeted(shstr_data, s.0 as usize, &mut budget).unwrap_or_default())
-        .collect();
 
     let mut f = Findings::default();
     f.format = "ELF";
@@ -414,90 +409,349 @@ fn parse_elf(data: &[u8]) -> Option<Findings> {
         _ => "other",
     }.to_string();
 
-    for (i, n) in names.iter().enumerate() {
-        if n.is_empty() { continue; }
-        let sh = secs[i];
-        f.sections.insert(SectionEntry {
-            name: n.clone(),
-            flags: sh.6,
-            vsize: sh.3,
-            rsize: sh.3,
-        });
-    }
+    let mut budget = ScanBudget::new();
+    let mut found_dynamic = false;
 
-    for (i, name) in names.iter().enumerate() {
-        if name.as_slice() == b".comment" {
-            if let Some(seg) = slice(data, secs[i].2, secs[i].3) {
-                for c in seg.split(|&b| b == 0) {
-                    if !c.is_empty() && c.len() < 256 {
-                        f.comments.insert(c.to_vec());
+    // Section header table. `e_shentsize` must be at least one real header
+    // (otherwise a zero/one-byte stride re-reads the same bytes thousands of
+    // times); extended numbering is honoured (e_shnum == 0 -> sh_size of
+    // section 0, e_shstrndx == SHN_XINDEX -> sh_link of section 0). A missing
+    // or malformed table is not fatal: the program-header dynamic path below
+    // still extracts DT_NEEDED from stripped/packed ELFs.
+    let shdr_min = if is64 { 64usize } else { 40usize };
+    let shentsize = e_shentsize as usize;
+    if e_shoff != 0 && shentsize >= shdr_min {
+        if let Some(shoff) = usize::try_from(e_shoff).ok() {
+            // (name, type, offset, size, entsize, link, flags)
+            let read_shdr = |base: usize| -> Option<(u32, u32, u64, u64, u64, u32, u64)> {
+                Some(if is64 {
+                    (
+                        rd!(32, base),
+                        rd!(32, base.checked_add(4)?),
+                        rd!(64, base.checked_add(24)?),
+                        rd!(64, base.checked_add(32)?),
+                        rd!(64, base.checked_add(56)?),
+                        rd!(32, base.checked_add(40)?),
+                        rd!(64, base.checked_add(8)?),
+                    )
+                } else {
+                    (
+                        rd!(32, base),
+                        rd!(32, base.checked_add(4)?),
+                        rd!(32, base.checked_add(16)?) as u64,
+                        rd!(32, base.checked_add(20)?) as u64,
+                        rd!(32, base.checked_add(36)?) as u64,
+                        rd!(32, base.checked_add(24)?),
+                        rd!(32, base.checked_add(8)?) as u64,
+                    )
+                })
+            };
+            if let Some(sh0) = read_shdr(shoff) {
+                let count_u64 = if e_shnum != 0 { u64::from(e_shnum) } else { sh0.3 };
+                let count = usize::try_from(count_u64).unwrap_or(0);
+                let table_ok = count > 0
+                    && count
+                        .checked_mul(shentsize)
+                        .and_then(|bytes| shoff.checked_add(bytes))
+                        .is_some_and(|end| end <= data.len());
+                if table_ok {
+                    let mut secs: Vec<(u32, u32, u64, u64, u64, u32, u64)> = Vec::new();
+                    if secs.try_reserve_exact(count).is_ok() {
+                        secs.push(sh0);
+                        for i in 1..count {
+                            let Some(base) = i
+                                .checked_mul(shentsize)
+                                .and_then(|delta| shoff.checked_add(delta))
+                            else { break; };
+                            let Some(sh) = read_shdr(base) else { break; };
+                            secs.push(sh);
+                        }
+                    }
+                    if secs.len() == count {
+                        let shstrndx_eff = if e_shstrndx == 0xffff {
+                            sh0.5 as usize
+                        } else {
+                            e_shstrndx as usize
+                        };
+                        let names: Vec<Vec<u8>> = match secs
+                            .get(shstrndx_eff)
+                            .and_then(|tab| slice(data, tab.2, tab.3))
+                        {
+                            Some(shstr_data) => secs
+                                .iter()
+                                .map(|s| {
+                                    read_cbytes_budgeted(shstr_data, s.0 as usize, &mut budget)
+                                        .unwrap_or_default()
+                                })
+                                .collect(),
+                            None => vec![Vec::new(); secs.len()],
+                        };
+
+                        for (i, n) in names.iter().enumerate() {
+                            if n.is_empty() { continue; }
+                            let sh = secs[i];
+                            // SHT_NOBITS (.bss) occupies no bytes in the file.
+                            let rsize = if sh.1 == 8 { 0 } else { sh.3 };
+                            f.sections.push(SectionEntry {
+                                name: n.clone(),
+                                flags: sh.6,
+                                vsize: sh.3,
+                                rsize,
+                            });
+                        }
+
+                        // .comment: deduplicated by range and charged per byte
+                        // so duplicate section headers cannot multiply the scan.
+                        let mut seen_comments: BTreeSet<(u64, u64)> = BTreeSet::new();
+                        for (i, name) in names.iter().enumerate() {
+                            if name.as_slice() != b".comment" { continue; }
+                            if budget.exhausted() { break; }
+                            let (off, size) = (secs[i].2, secs[i].3);
+                            if !seen_comments.insert((off, size)) { continue; }
+                            if let Some(seg) = slice(data, off, size) {
+                                if !budget.charge(seg.len()) { break; }
+                                for c in seg.split(|&b| b == 0) {
+                                    if !c.is_empty() && c.len() < 256 {
+                                        f.comments.insert(c.to_vec());
+                                    }
+                                }
+                            }
+                        }
+
+                        // SHT_DYNAMIC (6) sections; the string table is sh_link.
+                        let dyn_entsize: u64 = if is64 { 16 } else { 8 };
+                        let mut seen_dynamic: BTreeSet<(u64, u64, u32)> = BTreeSet::new();
+                        for &(_, sh_type, sh_off, sh_size, sh_entsize, sh_link, _) in &secs {
+                            if sh_type != 6 { continue; }
+                            if budget.exhausted() { break; }
+                            if sh_entsize != 0 && sh_entsize < dyn_entsize { continue; }
+                            if !seen_dynamic.insert((sh_off, sh_size, sh_link)) { continue; }
+                            found_dynamic = true;
+                            let dynstr_data = secs
+                                .get(sh_link as usize)
+                                .and_then(|st| slice(data, st.2, st.3));
+                            let Some(count) = sh_size.checked_div(dyn_entsize) else { continue; };
+                            for j in 0..count {
+                                // Charge every entry, including ignored tags.
+                                if f.imports.len() >= MAX_IMPORT_ENTRIES
+                                    || !budget.charge(dyn_entsize as usize)
+                                {
+                                    break;
+                                }
+                                let Some(b_u64) = j
+                                    .checked_mul(dyn_entsize)
+                                    .and_then(|d| sh_off.checked_add(d))
+                                else { break; };
+                                let Some(b) = usize::try_from(b_u64).ok() else { break; };
+                                let tag = if is64 { read_u64(b) } else { read_u32(b).map(u64::from) };
+                                let val = if is64 {
+                                    b.checked_add(8).and_then(read_u64)
+                                } else {
+                                    b.checked_add(4).and_then(read_u32).map(u64::from)
+                                };
+                                let (Some(tag), Some(val)) = (tag, val) else { break; };
+                                match tag {
+                                    0 => break,
+                                    1 => if let Some(sd) = dynstr_data {
+                                        if let Ok(val_usize) = usize::try_from(val) {
+                                            if let Some(lib) = read_cbytes_budgeted(sd, val_usize, &mut budget) {
+                                                f.imports.insert(ImportEntry::ElfNeededLib(lib));
+                                            }
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        // Symbol tables (SHT_SYMTAB=2, SHT_DYNSYM=11). An
+                        // sh_entsize smaller than the ABI symbol struct would
+                        // step into the middle of entries and loop for billions
+                        // of iterations; skip such sections. Every entry is
+                        // charged even when st_name == 0.
+                        let sym_min: u64 = if is64 { 24 } else { 16 };
+                        let mut seen_symtab: BTreeSet<(u64, u64, u64, u32)> = BTreeSet::new();
+                        for &(_, sh_type, sh_off, sh_size, sh_entsize, sh_link, _) in &secs {
+                            if sh_type != 2 && sh_type != 11 { continue; }
+                            if budget.exhausted() { break; }
+                            if f.imports.len() >= MAX_IMPORT_ENTRIES
+                                && f.exports.len() >= MAX_EXPORT_ENTRIES
+                            {
+                                break;
+                            }
+                            let entsize = if sh_entsize == 0 { sym_min } else { sh_entsize };
+                            if entsize < sym_min { continue; }
+                            if !seen_symtab.insert((sh_off, sh_size, entsize, sh_link)) { continue; }
+                            let Some(strtab) = secs.get(sh_link as usize) else { continue; };
+                            let Some(sd) = slice(data, strtab.2, strtab.3) else { continue; };
+                            let Some(count) = sh_size.checked_div(entsize) else { continue; };
+                            let (info_off, shndx_off) = if is64 { (4usize, 6usize) } else { (12, 14) };
+                            for k in 0..count {
+                                if !budget.charge(entsize as usize) { break; }
+                                let Some(b_u64) = k
+                                    .checked_mul(entsize)
+                                    .and_then(|d| sh_off.checked_add(d))
+                                else { break; };
+                                let Some(b) = usize::try_from(b_u64).ok() else { break; };
+                                let Some(st_name) = read_u32(b) else { break; };
+                                if st_name == 0 { continue; }
+                                let Some(&st_info) = b.checked_add(info_off).and_then(|o| data.get(o)) else { break; };
+                                let Some(shndx_pos) = b.checked_add(shndx_off) else { break; };
+                                let st_shndx = if is_le {
+                                    ru16(data, shndx_pos).unwrap_or(0)
+                                } else {
+                                    ru16b(data, shndx_pos).unwrap_or(0)
+                                };
+                                let Some(sym) = read_cbytes_budgeted(sd, st_name as usize, &mut budget) else { continue };
+                                let (bind, typ) = (st_info >> 4, st_info & 0xf);
+                                let global = bind == 1 || bind == 2;
+                                let exportable = typ == 1 || typ == 2;
+                                if st_shndx == 0 && global {
+                                    if f.imports.len() < MAX_IMPORT_ENTRIES {
+                                        f.imports.insert(ImportEntry::ElfSymbol(sym));
+                                    }
+                                } else if st_shndx != 0 && global && exportable {
+                                    if f.exports.len() < MAX_EXPORT_ENTRIES {
+                                        f.exports.insert(sym);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    let dynstr_data = names.iter().position(|n| n.as_slice() == b".dynstr")
-        .and_then(|i| slice(data, secs[i].2, secs[i].3));
+    // Stripped/packed ELFs without a usable section table: read DT_NEEDED
+    // from PT_DYNAMIC in the program headers.
+    if !found_dynamic {
+        parse_elf_phdr_dynamic(
+            data, is64, is_le, e_phoff, e_phentsize, e_phnum, &mut budget, &mut f,
+        );
+    }
 
-    for (i, name) in names.iter().enumerate() {
-        if name.as_slice() != b".dynamic" { continue; }
-        let (off, size) = (secs[i].2, secs[i].3);
-        let entsize: u64 = if is64 { 16 } else { 8 };
-        let Some(count) = size.checked_div(entsize) else { continue; };
+    f.sections.sort();
+    Some(f)
+}
+
+/// Extract DT_NEEDED library names from program headers (PT_DYNAMIC + PT_LOAD),
+/// used when an ELF has no usable section header table.
+#[allow(clippy::too_many_arguments)]
+fn parse_elf_phdr_dynamic(
+    data: &[u8],
+    is64: bool,
+    is_le: bool,
+    e_phoff: u64,
+    e_phentsize: u16,
+    e_phnum: u16,
+    budget: &mut ScanBudget,
+    f: &mut Findings,
+) {
+    let ph_min = if is64 { 56usize } else { 32usize };
+    let phentsize = e_phentsize as usize;
+    if e_phoff == 0 || phentsize < ph_min {
+        return;
+    }
+    let Ok(phoff) = usize::try_from(e_phoff) else { return; };
+    if phoff >= data.len() {
+        return;
+    }
+    let max_phnum = (data.len() - phoff) / phentsize;
+    let phnum = (e_phnum as usize).min(max_phnum);
+    if phnum == 0 {
+        return;
+    }
+
+    let read_u32 = |o: usize| if is_le { ru32(data, o) } else { ru32b(data, o) };
+    let read_u64 = |o: usize| if is_le { ru64(data, o) } else { ru64b(data, o) };
+
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (p_offset, p_vaddr, p_filesz)
+    let mut dynamic_segments: Vec<(u64, u64)> = Vec::new(); // (p_offset, p_filesz)
+    for i in 0..phnum {
+        let Some(base) = i
+            .checked_mul(phentsize)
+            .and_then(|delta| phoff.checked_add(delta))
+        else { break; };
+        let Some(p_type) = read_u32(base) else { break; };
+        let (p_offset, p_vaddr, p_filesz) = if is64 {
+            (
+                read_u64(base + 8),
+                read_u64(base + 16),
+                read_u64(base + 32),
+            )
+        } else {
+            (
+                read_u32(base + 4).map(u64::from),
+                read_u32(base + 8).map(u64::from),
+                read_u32(base + 16).map(u64::from),
+            )
+        };
+        let (Some(p_offset), Some(p_vaddr), Some(p_filesz)) = (p_offset, p_vaddr, p_filesz)
+        else { break; };
+        match p_type {
+            1 => loads.push((p_offset, p_vaddr, p_filesz)),     // PT_LOAD
+            2 => dynamic_segments.push((p_offset, p_filesz)),   // PT_DYNAMIC
+            _ => {}
+        }
+    }
+
+    let dyn_entsize: u64 = if is64 { 16 } else { 8 };
+    for (dyn_off, dyn_size) in dynamic_segments {
+        if budget.exhausted() { break; }
+        let Some(count) = dyn_size.checked_div(dyn_entsize) else { continue; };
+        let mut needed: Vec<u64> = Vec::new();
+        let mut strtab_va: Option<u64> = None;
+        let mut strtab_size: u64 = 0;
         for j in 0..count {
-            if budget.exhausted() { break; }
-            let b_u64 = off.checked_add(j.checked_mul(entsize)?)?;
-            let b = usize::try_from(b_u64).ok()?;
-            let tag = if is64 { rd!(64, b) } else { rd!(32, b) as u64 };
-            let val = if is64 { rd!(64, b.checked_add(8)?) } else { rd!(32, b.checked_add(4)?) as u64 };
+            if !budget.charge(dyn_entsize as usize) { break; }
+            let Some(b_u64) = j
+                .checked_mul(dyn_entsize)
+                .and_then(|delta| dyn_off.checked_add(delta))
+            else { break; };
+            let Some(b) = usize::try_from(b_u64).ok() else { break; };
+            let (tag, val) = if is64 {
+                let Some(tag) = read_u64(b) else { break; };
+                let Some(val) = b.checked_add(8).and_then(read_u64) else { break; };
+                (tag as i64, val)
+            } else {
+                let Some(tag) = read_u32(b) else { break; };
+                let Some(val) = b.checked_add(4).and_then(read_u32) else { break; };
+                (i64::from(tag as i32), u64::from(val))
+            };
             match tag {
-                0 => break,
-                1 => if let Some(sd) = dynstr_data {
-                    if let Some(val_usize) = usize::try_from(val).ok() {
-                        if let Some(lib) = read_cbytes_budgeted(sd, val_usize, &mut budget) {
-                            f.imports.insert(ImportEntry::ElfNeededLib(lib));
-                        }
-                    }
+                0 => break,                 // DT_NULL
+                1 => if needed.len() < MAX_IMPORT_ENTRIES {
+                    needed.push(val);       // DT_NEEDED
                 },
+                5 => strtab_va = Some(val), // DT_STRTAB
+                10 => strtab_size = val,    // DT_STRSZ
                 _ => {}
             }
         }
-    }
-
-    for &(_, sh_type, sh_off, sh_size, sh_entsize, sh_link, _sh_flags) in &secs {
-        if sh_type != 2 && sh_type != 11 { continue; }
-        let strtab = secs.get(sh_link as usize)?;
-        let sd = slice(data, strtab.2, strtab.3)?;
-        let entsize = if sh_entsize > 0 { sh_entsize } else { if is64 { 24 } else { 16 } };
-        let Some(count) = sh_size.checked_div(entsize) else { continue; };
-        let (info_off, shndx_off) = if is64 { (4usize, 6usize) } else { (12, 14) };
-
-        for k in 0..count {
-            if budget.exhausted() { break; }
-            let b_u64 = sh_off.checked_add(k.checked_mul(entsize)?)?;
-            let b = usize::try_from(b_u64).ok()?;
-            let st_name = match rd!(32, b) { 0 => continue, n => n };
-            let st_info = *data.get(b.checked_add(info_off)?)?;
-            let shndx_pos = b.checked_add(shndx_off)?;
-            let st_shndx = if is_le {
-                ru16(data, shndx_pos).unwrap_or(0)
+        let Some(strtab_va) = strtab_va else { continue; };
+        if strtab_size == 0 {
+            continue;
+        }
+        // Map the string table's virtual address through a PT_LOAD segment.
+        let Some(file_off) = loads.iter().find_map(|&(p_offset, p_vaddr, p_filesz)| {
+            let delta = strtab_va.checked_sub(p_vaddr)?;
+            if delta < p_filesz {
+                p_offset.checked_add(delta)
             } else {
-                ru16b(data, shndx_pos).unwrap_or(0)
-            };
-            let Some(sym) = read_cbytes_budgeted(sd, st_name as usize, &mut budget) else { continue };
-            let (bind, typ) = (st_info >> 4, st_info & 0xf);
-            let global = bind == 1 || bind == 2;
-            let exportable = typ == 1 || typ == 2;
-            if st_shndx == 0 && global {
-                f.imports.insert(ImportEntry::ElfSymbol(sym));
-            } else if st_shndx != 0 && global && exportable {
-                f.exports.insert(sym);
+                None
+            }
+        }) else { continue; };
+        let Some(sd) = slice(data, file_off, strtab_size) else { continue; };
+        for name_off in needed {
+            if f.imports.len() >= MAX_IMPORT_ENTRIES || budget.exhausted() { break; }
+            if let Ok(off) = usize::try_from(name_off) {
+                if let Some(lib) = read_cbytes_budgeted(sd, off, budget) {
+                    f.imports.insert(ImportEntry::ElfNeededLib(lib));
+                }
             }
         }
     }
-
-    Some(f)
 }
 
 
@@ -536,11 +790,18 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
     let opt          = coff.checked_add(20)?;
     let magic        = ru16(data, opt)?;
 
-    let (_nrva_off, dd_off, ptr_bits) = match magic {
+    let (nrva_off, dd_off, ptr_bits) = match magic {
         0x10b => (92usize,  96usize,  32u32),
         0x20b => (108usize, 112usize, 64u32),
         _ => return None,
     };
+    // NumberOfRvaAndSizes must lie inside the optional header. Directory
+    // entries are read only when both opt_size and this count include them;
+    // otherwise opt + dd_off would run into the section header table.
+    if opt_size < nrva_off + 4 {
+        return None;
+    }
+    let nrva = ru32(data, opt.checked_add(nrva_off)?)?;
 
     let sec_tab = opt.checked_add(opt_size)?;
     let mut secs: Vec<PeSection> = Vec::with_capacity(num_sections);
@@ -566,7 +827,7 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
     }.to_string();
     for s in &secs {
         if s.name.is_empty() { continue; }
-        f.sections.insert(SectionEntry {
+        f.sections.push(SectionEntry {
             name: s.name.clone(),
             flags: u64::from(s.chars),
             vsize: u64::from(s.vsize),
@@ -574,11 +835,20 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         });
     }
 
-    let imp_rva = opt.checked_add(dd_off).and_then(|o| o.checked_add(8)).and_then(|o| ru32(data, o)).unwrap_or(0);
+    let imp_rva = if nrva >= 2 && opt_size >= dd_off + 16 {
+        opt.checked_add(dd_off).and_then(|o| o.checked_add(8)).and_then(|o| ru32(data, o)).unwrap_or(0)
+    } else {
+        0
+    };
     if imp_rva != 0 {
         if let Some(mut id_off) = rva_to_off(&secs, imp_rva) {
             const MAX_IMPORT_DLLS: usize = 16_384;
-            for _ in 0..MAX_IMPORT_DLLS {
+            // Global cap across all descriptors: a crafted file could otherwise
+            // combine 16k descriptors with a shared 65k-thunk table for >1e9
+            // iterations and allocations.
+            const MAX_TOTAL_THUNKS: usize = 262_144;
+            let mut total_thunks: usize = 0;
+            'dlls: for _ in 0..MAX_IMPORT_DLLS {
                 if id_off.checked_add(20).map_or(true, |end| end > data.len()) { break; }
                 let ilt  = ru32(data, id_off).unwrap_or(0);
                 let name = id_off.checked_add(12).and_then(|o| ru32(data, o)).unwrap_or(0);
@@ -595,7 +865,18 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
                     let sz = if ptr_bits == 64 { 8usize } else { 4usize };
                     const MAX_THUNKS: usize = 65_536;
                     for _ in 0..MAX_THUNKS {
-                        if budget.exhausted() { break; }
+                        if total_thunks >= MAX_TOTAL_THUNKS
+                            || f.imports.len() >= MAX_IMPORT_ENTRIES
+                            || budget.exhausted()
+                        {
+                            break 'dlls;
+                        }
+                        // Charge every thunk (ordinal ones included) so the
+                        // scan budget covers ordinal-only import tables too.
+                        if !budget.charge(sz) {
+                            break 'dlls;
+                        }
+                        total_thunks += 1;
                         let tv = if ptr_bits == 64 {
                             let Some(v) = ru64(data, toff) else { break };
                             v
@@ -636,15 +917,19 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         }
     }
 
-    let exp_rva = opt.checked_add(dd_off).and_then(|o| ru32(data, o)).unwrap_or(0);
+    let exp_rva = if nrva >= 1 && opt_size >= dd_off + 8 {
+        opt.checked_add(dd_off).and_then(|o| ru32(data, o)).unwrap_or(0)
+    } else {
+        0
+    };
     if exp_rva != 0 {
         if let Some(eo) = rva_to_off(&secs, exp_rva) {
             let n_names = eo.checked_add(24).and_then(|o| ru32(data, o)).unwrap_or(0) as usize;
             let names_rva = eo.checked_add(32).and_then(|o| ru32(data, o)).unwrap_or(0);
             if let Some(no) = rva_to_off(&secs, names_rva) {
-                let capped_names = n_names.min(262_144);
+                let capped_names = n_names.min(MAX_EXPORT_ENTRIES);
                 for i in 0..capped_names {
-                    if budget.exhausted() { break; }
+                    if budget.exhausted() || f.exports.len() >= MAX_EXPORT_ENTRIES { break; }
                     let Some(entry_off) = i.checked_mul(4).and_then(|x| no.checked_add(x)) else { break };
                     let Some(nr) = ru32(data, entry_off) else { break };
                     if let Some(o) = rva_to_off(&secs, nr) {
@@ -659,11 +944,17 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
 
     const MAX_RDATA_STRINGS: usize = 65_536;
     const MARKERS: [&str; 7] = ["rustc", "golang", "go.buildinfo", "msvc", "clang", "gcc ", "go1."];
+    // Duplicate section headers pointing at the same bytes are scanned once,
+    // and every scanned byte is charged to the shared budget.
+    let mut seen_rdata_ranges: BTreeSet<(usize, usize)> = BTreeSet::new();
     for s in &secs {
         if s.name.as_slice() != b".rdata" && s.name.as_slice() != b".rodata" { continue; }
+        if budget.exhausted() { break; }
         let start = s.rawptr as usize;
         let end = start.saturating_add(s.rawsize as usize).min(data.len());
         if start >= end { continue; }
+        if !seen_rdata_ranges.insert((start, end)) { continue; }
+        if !budget.charge(end - start) { break; }
         for_each_ascii_string(&data[start..end], 8, |txt| {
             if f.rdata_strings.len() >= MAX_RDATA_STRINGS {
                 return;
@@ -674,6 +965,7 @@ fn parse_pe(data: &[u8]) -> Option<Findings> {
         });
     }
 
+    f.sections.sort();
     Some(f)
 }
 
@@ -712,6 +1004,23 @@ fn is_cpp_itanium(s: &str) -> bool {
     c.is_ascii_digit() || c.is_ascii_uppercase()
 }
 
+/// Matches a Go release marker like `go1.21` (the dot must be followed by a
+/// digit), so an arbitrary string containing the bare prefix `go1.` does not
+/// count as a compiler marker.
+fn contains_go_version(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"go1." {
+            if bytes.get(i + 4).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn detect_language(f: &Findings) -> String {
     let mut score: Vec<(&'static str, u32)> = vec![
         ("Rust", 0), ("C++", 0), ("Go", 0), ("C", 0),
@@ -725,7 +1034,7 @@ fn detect_language(f: &Findings) -> String {
     for c in &f.comments {
         let lc = String::from_utf8_lossy(c).to_lowercase();
         if lc.contains("rustc")                        { add("Rust", 100); }
-        if lc.contains("go1.") || lc.contains("golang") { add("Go", 100); }
+        if contains_go_version(&lc) || lc.contains("golang") { add("Go", 100); }
         if lc.contains("clang")                        { add("C", 30); add("C++", 30); }
         if lc.contains("gnu c") || lc.contains("gcc")  { add("C", 30); add("C++", 30); }
         if lc.contains("msvc") || lc.contains("microsoft") { add("C", 20); add("C++", 20); }
@@ -766,12 +1075,19 @@ fn detect_language(f: &Findings) -> String {
         let lc = s.to_lowercase();
         if lc.contains("rustc") || lc.contains("__rust")        { add("Rust", 60); }
         if lc.contains("go.buildinfo") || lc.contains("golang") { add("Go", 60); }
-        if lc.contains("clang") || lc.contains("msvc")          { add("C++", 20); }
+        if lc.contains("clang") || lc.contains("msvc")          { add("C", 20); add("C++", 20); }
     }
 
-    score.into_iter().max_by_key(|(_, v)| *v)
-        .filter(|(_, v)| *v > 0)
-        .map(|(l, _)| l.to_string())
+    // Explicit tie-break: the earlier entry in [Rust, C++, Go, C] wins, so a
+    // GCC/Clang `.comment` that scores C and C++ equally resolves to C++
+    // instead of depending on `max_by_key`'s last-element behaviour.
+    let mut best: Option<(&'static str, u32)> = None;
+    for (lang, value) in score {
+        if value > 0 && best.is_none_or(|(_, best_value)| value > best_value) {
+            best = Some((lang, value));
+        }
+    }
+    best.map(|(lang, _)| lang.to_string())
         .unwrap_or_else(|| "Unknown".into())
 }
 
@@ -782,6 +1098,9 @@ fn structural_hash(f: &Findings, lang: &str) -> [u8; 32] {
     hasher.update_len_prefixed(b"ith-structural-hash-v3");
     hasher.update_len_prefixed(f.format.as_bytes());
     hasher.update_len_prefixed(f.arch.as_bytes());
+    // `lang` is a heuristic derived from comments, symbol shapes, section names
+    // and compiler marker strings, so those inputs reach the digest through this
+    // field even though the raw strings are not hashed themselves.
     hasher.update_len_prefixed(lang.as_bytes());
 
     hasher.update_u64(f.imports.len() as u64);
@@ -832,11 +1151,26 @@ pub fn run_mode(args: &[OsString]) {
         .first()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some(raw_path) = args.get(1) else {
-        eprintln!("usage: {} <binary>", sanitize_display(&program));
+    // Exactly one positional path; `--` ends flag parsing (paths may start
+    // with `/` on Unix). Extra positionals are rejected instead of ignored.
+    let mut positional: Vec<&OsString> = Vec::new();
+    let mut end_of_flags = false;
+    for arg in args.iter().skip(1) {
+        if !end_of_flags {
+            if let Some(s) = arg.to_str() {
+                if s == "--" {
+                    end_of_flags = true;
+                    continue;
+                }
+            }
+        }
+        positional.push(arg);
+    }
+    if positional.len() != 1 {
+        eprintln!("usage: {} [--] <binary>", sanitize_display(&program));
         process::exit(1);
-    };
-    let path = std::path::PathBuf::from(raw_path);
+    }
+    let path = std::path::PathBuf::from(positional[0]);
     let data = match read_regular_file(&path) {
         Ok(d) => d,
         Err(e) => {
@@ -1029,6 +1363,12 @@ mod tests {
         assert_eq!(read_cbytes_budgeted(b"abc", 0, &mut budget), None);
         assert_eq!(read_cbytes_budgeted(b"abc\0", 4, &mut budget), None);
         assert_eq!(read_cbytes_budgeted(b"\0", 0, &mut budget).as_deref(), Some(&b""[..]));
+
+        // Unterminated scans are charged and eventually exhaust the budget.
+        let mut small = ScanBudget { remaining: 8 };
+        assert_eq!(read_cbytes_budgeted(b"abcdefghij", 0, &mut small), None);
+        assert_eq!(small.remaining, 0);
+        assert_eq!(read_cbytes_budgeted(b"a\0", 0, &mut small), None);
     }
 
     #[test]
@@ -1051,7 +1391,7 @@ mod tests {
         assert_eq!(detect_language(&findings()), "Unknown");
 
         let mut rust = findings();
-        rust.sections.insert(SectionEntry {
+        rust.sections.push(SectionEntry {
             name: b".rustc".to_vec(),
             flags: 0,
             vsize: 0,
@@ -1086,16 +1426,44 @@ mod tests {
         assert_ne!(structural_hash(&lang, "Rust"), baseline);
 
         let mut sec = findings();
-        sec.sections.insert(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
+        sec.sections.push(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
         let with_section = structural_hash(&sec, "Unknown");
         assert_ne!(with_section, baseline);
         let mut sec2 = findings();
-        sec2.sections.insert(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
+        sec2.sections.push(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
         assert_eq!(structural_hash(&sec2, "Unknown"), with_section);
 
         let mut flag = findings();
-        flag.sections.insert(SectionEntry { name: b".text".to_vec(), flags: 0, vsize: 100, rsize: 96 });
+        flag.sections.push(SectionEntry { name: b".text".to_vec(), flags: 0, vsize: 100, rsize: 96 });
         assert_ne!(structural_hash(&flag, "Unknown"), with_section);
+
+        // Multiplicity must count: a second byte-identical header is a different
+        // binary, even though the set of (name, flags, vsize, rsize) tuples is not.
+        let mut dup = findings();
+        for _ in 0..2 {
+            dup.sections.push(SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 });
+        }
+        assert_ne!(structural_hash(&dup, "Unknown"), with_section);
+
+        // Order independence must survive the switch away from a set.
+        let mut reversed = findings();
+        let mut entries = vec![
+            SectionEntry { name: b".data".to_vec(), flags: 0x4000_0040, vsize: 8, rsize: 8 },
+            SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 },
+        ];
+        for e in entries.drain(..).rev() {
+            reversed.sections.push(e);
+        }
+        reversed.sections.sort();
+        let mut forward = findings();
+        for e in [
+            SectionEntry { name: b".data".to_vec(), flags: 0x4000_0040, vsize: 8, rsize: 8 },
+            SectionEntry { name: b".text".to_vec(), flags: 0x6000_0020, vsize: 100, rsize: 96 },
+        ] {
+            forward.sections.push(e);
+        }
+        forward.sections.sort();
+        assert_eq!(structural_hash(&reversed, "Unknown"), structural_hash(&forward, "Unknown"));
 
         let mut imp = findings();
         imp.imports.insert(ImportEntry::PeNamed { dll_lower: b"kernel32.dll".to_vec(), func: b"CreateFileW".to_vec() });
@@ -1109,6 +1477,22 @@ mod tests {
         unrelated.comments.insert(b"noise".to_vec());
         unrelated.rdata_strings.insert("noise".to_string());
         assert_eq!(structural_hash(&unrelated, "Unknown"), baseline, "comments and rdata strings are not part of the structural hash");
+
+        // ...but they are not inert either: the language heuristic is part of the
+        // digest and it reads compiler marker strings, so a *marker* in .rdata or
+        // .comment does move the hash. Pin that behaviour instead of implying the
+        // strings are ignored outright.
+        let mut marker = findings();
+        marker.rdata_strings.insert("clang version 18.1.8".to_string());
+        let marker_lang = detect_language(&marker);
+        assert_eq!(marker_lang, "C++");
+        assert_ne!(structural_hash(&marker, &marker_lang), baseline);
+
+        let mut marker_comment = findings();
+        marker_comment.comments.insert(b"rustc version 1.99.1".to_vec());
+        let comment_lang = detect_language(&marker_comment);
+        assert_eq!(comment_lang, "Rust");
+        assert_ne!(structural_hash(&marker_comment, &comment_lang), baseline);
 
         lang.arch = "x86_64".to_string();
         assert_eq!(structural_hash(&lang, "Rust"), structural_hash(&findings(), "Rust"));
@@ -1176,5 +1560,320 @@ mod tests {
                 let _ = parse_pe(&data[..cut]);
             }
         }
+    }
+
+    // ── Hostile-parser regression fixtures ──────────────────────────────────
+
+    fn put_u16(data: &mut [u8], off: usize, value: u16) {
+        data[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put_u32(data: &mut [u8], off: usize, value: u32) {
+        data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put_u64(data: &mut [u8], off: usize, value: u64) {
+        data[off..off + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// PE32 with `num_dlls` import descriptors (distinct 5-byte DLL names), all
+    /// sharing one `num_thunks`-entry ordinal thunk table.
+    fn pe32_ordinal_bomb(num_dlls: usize, num_thunks: usize) -> Vec<u8> {
+        let pe_off = 0x40usize;
+        let opt_off = pe_off + 24;
+        let opt_size = 224usize;
+        let sec_tab = opt_off + opt_size;
+        let raw = 0x1000usize;
+        let import_off = raw;
+        let thunk_off = import_off + num_dlls * 20;
+        let name_off = thunk_off + (num_thunks + 1) * 4;
+        let total = name_off + num_dlls * 6;
+        let mut data = vec![0u8; total];
+        data[..2].copy_from_slice(b"MZ");
+        put_u32(&mut data, 0x3c, pe_off as u32);
+        data[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        put_u16(&mut data, pe_off + 4, 0x14c);
+        put_u16(&mut data, pe_off + 6, 1);
+        put_u16(&mut data, pe_off + 20, opt_size as u16);
+        put_u16(&mut data, opt_off, 0x10b);
+        put_u32(&mut data, opt_off + 92, 16);
+        put_u32(&mut data, opt_off + 104, import_off as u32);
+        put_u32(&mut data, opt_off + 108, (num_dlls * 20) as u32);
+        data[sec_tab..sec_tab + 6].copy_from_slice(b".data\0");
+        put_u32(&mut data, sec_tab + 8, total as u32);
+        put_u32(&mut data, sec_tab + 12, raw as u32);
+        put_u32(&mut data, sec_tab + 16, total as u32);
+        put_u32(&mut data, sec_tab + 20, raw as u32);
+        put_u32(&mut data, sec_tab + 36, 0xC000_0040);
+        for i in 0..num_dlls {
+            let d = import_off + i * 20;
+            put_u32(&mut data, d, thunk_off as u32);
+            put_u32(&mut data, d + 12, (name_off + i * 6) as u32);
+            put_u32(&mut data, d + 16, thunk_off as u32);
+            let n = name_off + i * 6;
+            data[n] = b'd';
+            data[n + 1..n + 5].copy_from_slice(format!("{:04x}", i % 0x10000).as_bytes());
+            data[n + 5] = 0;
+        }
+        for j in 0..num_thunks {
+            put_u32(&mut data, thunk_off + j * 4, 0x8000_0000 | ((j as u32 + 1) & 0xffff));
+        }
+        data
+    }
+
+    /// Minimal PE32 whose optional header ends at `opt_size` and whose section
+    /// header starts right there (so truncated-directory reads would land on
+    /// the section header, which begins with the valid RVA `raw`).
+    fn pe32_truncated_optional_fixture(opt_size: usize, nrva: u32) -> Vec<u8> {
+        let pe_off = 0x40usize;
+        let opt_off = pe_off + 24;
+        let sec_tab = opt_off + opt_size;
+        let raw = 0x1000usize;
+        let mut data = vec![0u8; raw + 0x100];
+        data[..2].copy_from_slice(b"MZ");
+        put_u32(&mut data, 0x3c, pe_off as u32);
+        data[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        put_u16(&mut data, pe_off + 4, 0x14c);
+        put_u16(&mut data, pe_off + 6, 1);
+        put_u16(&mut data, pe_off + 20, opt_size as u16);
+        put_u16(&mut data, opt_off, 0x10b);
+        if opt_size >= 96 {
+            put_u32(&mut data, opt_off + 92, nrva);
+        }
+        if opt_size >= 112 {
+            put_u32(&mut data, opt_off + 104, raw as u32);
+        }
+        // Section header begins with the little-endian RVA 0x1000.
+        put_u32(&mut data, sec_tab, raw as u32);
+        put_u32(&mut data, sec_tab + 8, 0x100);
+        put_u32(&mut data, sec_tab + 12, raw as u32);
+        put_u32(&mut data, sec_tab + 16, 0x100);
+        put_u32(&mut data, sec_tab + 20, raw as u32);
+        put_u32(&mut data, sec_tab + 36, 0x4000_0040);
+        // Import descriptor at raw -> one ordinal thunk.
+        put_u32(&mut data, raw, (raw + 64) as u32);
+        put_u32(&mut data, raw + 16, (raw + 64) as u32);
+        put_u32(&mut data, raw + 64, 0x8000_0001);
+        data
+    }
+
+    #[test]
+    fn pe_ordinal_import_bomb_is_bounded() {
+        use std::time::{Duration, Instant};
+        let data = pe32_ordinal_bomb(16_384, 65_536);
+        assert!(data.len() < 700 * 1024, "fixture is {} bytes", data.len());
+        let start = Instant::now();
+        let f = parse_pe(&data).expect("bomb fixture must still parse");
+        let elapsed = start.elapsed();
+        assert!(
+            f.imports.len() <= MAX_IMPORT_ENTRIES,
+            "imports grew past the cap: {}",
+            f.imports.len()
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "ordinal bomb took {elapsed:?} (cap bypassed?)"
+        );
+    }
+
+    #[test]
+    fn pe_data_directories_respect_optional_header_bounds() {
+        // Truncated optional header: the second directory entry would sit on
+        // the section header, which encodes a valid RVA in its first 4 bytes.
+        let truncated = pe32_truncated_optional_fixture(104, 16);
+        let f = parse_pe(&truncated).expect("fixture parses");
+        assert!(f.imports.is_empty(), "import directory read past opt_size");
+
+        // Same file with the import directory inside the optional header.
+        let full = pe32_truncated_optional_fixture(112, 16);
+        let f = parse_pe(&full).expect("fixture parses");
+        assert_eq!(f.imports.len(), 1, "in-bounds import directory must be parsed");
+        assert!(f.imports.contains(&ImportEntry::PeOrdinal {
+            dll_lower: b"?".to_vec(),
+            ordinal: 1,
+        }));
+
+        // Enough opt_size, but NumberOfRvaAndSizes says there are no directories.
+        let zero_dirs = pe32_truncated_optional_fixture(224, 0);
+        let f = parse_pe(&zero_dirs).expect("fixture parses");
+        assert!(f.imports.is_empty(), "directories ignored when nrva == 0");
+    }
+
+    fn init_elf64(
+        data: &mut [u8],
+        phoff: u64,
+        shoff: u64,
+        phentsize: u16,
+        phnum: u16,
+        shentsize: u16,
+        shnum: u16,
+        shstrndx: u16,
+    ) {
+        data[..4].copy_from_slice(b"\x7fELF");
+        data[4] = 2; // ELFCLASS64
+        data[5] = 1; // ELFDATA2LSB
+        data[6] = 1;
+        put_u16(data, 16, 2);
+        put_u16(data, 18, 0x3e);
+        put_u32(data, 20, 1);
+        put_u64(data, 32, phoff);
+        put_u64(data, 40, shoff);
+        put_u16(data, 52, 64);
+        put_u16(data, 54, phentsize);
+        put_u16(data, 56, phnum);
+        put_u16(data, 58, shentsize);
+        put_u16(data, 60, shnum);
+        put_u16(data, 62, shstrndx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_shdr64(
+        data: &mut [u8],
+        base: usize,
+        name: u32,
+        sh_type: u32,
+        flags: u64,
+        offset: u64,
+        size: u64,
+        link: u32,
+        entsize: u64,
+    ) {
+        put_u32(data, base, name);
+        put_u32(data, base + 4, sh_type);
+        put_u64(data, base + 8, flags);
+        put_u64(data, base + 24, offset);
+        put_u64(data, base + 32, size);
+        put_u32(data, base + 40, link);
+        put_u64(data, base + 56, entsize);
+    }
+
+    #[test]
+    fn elf_section_table_bombs_are_bounded() {
+        use std::time::{Duration, Instant};
+
+        // e_shentsize == 0 would duplicate section 0 65,535 times.
+        let mut zero_entsize = vec![0u8; 512];
+        init_elf64(&mut zero_entsize, 0, 64, 0, 0, 0, 0xffff, 0);
+        let f = parse_elf(&zero_entsize).expect("malformed table falls back gracefully");
+        assert!(f.sections.is_empty() && f.imports.is_empty());
+
+        // sh_entsize == 1 on a 64 KiB zero symbol table: previously ~65k
+        // iterations of st_name == 0 per section, with no budget charge.
+        let mut bad_entsize = vec![0u8; 0x10200];
+        init_elf64(&mut bad_entsize, 0, 64, 0, 0, 64, 3, 1);
+        write_shdr64(&mut bad_entsize, 64, 0, 0, 0, 0, 0, 0, 0);
+        write_shdr64(&mut bad_entsize, 128, 1, 3, 0, 0x100, 19, 0, 0);
+        write_shdr64(&mut bad_entsize, 192, 11, 2, 0, 0x200, 0x10000, 1, 1);
+        bad_entsize[0x100..0x113].copy_from_slice(b"\0.shstrtab\0.symtab\0");
+        let start = Instant::now();
+        let f = parse_elf(&bad_entsize).expect("fixture parses");
+        assert!(f.imports.is_empty() && f.exports.is_empty());
+        assert!(f.sections.iter().any(|s| s.name == b".symtab"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // 998 duplicate symbol-table sections pointing at the same zero region.
+        let mut dup_sections = vec![0u8; 0x20100];
+        init_elf64(&mut dup_sections, 0, 64, 0, 0, 64, 1000, 1);
+        write_shdr64(&mut dup_sections, 64, 0, 0, 0, 0, 0, 0, 0);
+        write_shdr64(&mut dup_sections, 128, 1, 3, 0, 0x10000, 19, 0, 0);
+        for i in 2..1000usize {
+            write_shdr64(&mut dup_sections, 64 + i * 64, 11, 2, 0, 0x10100, 0x10000, 1, 24);
+        }
+        dup_sections[0x10000..0x10013].copy_from_slice(b"\0.shstrtab\0.symtab\0");
+        let start = Instant::now();
+        let f = parse_elf(&dup_sections).expect("fixture parses");
+        assert!(f.imports.is_empty() && f.exports.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn elf_dynamic_uses_section_type_and_nobits_has_no_file_image() {
+        let mut data = vec![0u8; 0x700];
+        init_elf64(&mut data, 0, 64, 0, 0, 64, 5, 1);
+        write_shdr64(&mut data, 64, 0, 0, 0, 0, 0, 0, 0);
+        write_shdr64(&mut data, 128, 1, 3, 0, 0x400, 31, 0, 0);          // .shstrtab
+        write_shdr64(&mut data, 192, 11, 8, 3, 0x500, 0x2000, 0, 0);      // .bss (NOBITS)
+        write_shdr64(&mut data, 256, 16, 6, 2, 0x500, 32, 4, 16);         // SHT_DYNAMIC named .mydyn
+        write_shdr64(&mut data, 320, 23, 3, 0, 0x600, 11, 0, 0);          // .dynstr
+        data[0x400..0x41f].copy_from_slice(b"\0.shstrtab\0.bss\0.mydyn\0.dynstr\0");
+        put_u64(&mut data, 0x500, 1);      // DT_NEEDED
+        put_u64(&mut data, 0x508, 1);      // offset 1 -> "libc.so.6"
+        put_u64(&mut data, 0x510, 0);      // DT_NULL
+        data[0x600..0x60b].copy_from_slice(b"\0libc.so.6\0");
+
+        let f = parse_elf(&data).expect("fixture parses");
+        let bss = f.sections.iter().find(|s| s.name == b".bss").expect(".bss present");
+        assert_eq!(bss.vsize, 0x2000);
+        assert_eq!(bss.rsize, 0, "SHT_NOBITS must not claim a file image");
+        assert!(f.sections.iter().any(|s| s.name == b".mydyn"));
+        assert!(f.imports.contains(&ImportEntry::ElfNeededLib(b"libc.so.6".to_vec())));
+    }
+
+    #[test]
+    fn elf_without_section_headers_reads_pt_dynamic() {
+        let mut data = vec![0u8; 0x300];
+        init_elf64(&mut data, 64, 0, 56, 2, 0, 0, 0);
+        // PT_LOAD: file offset 0x200, vaddr 0x400000, filesz 0x200.
+        put_u32(&mut data, 64, 1);
+        put_u32(&mut data, 68, 5);
+        put_u64(&mut data, 72, 0x200);
+        put_u64(&mut data, 80, 0x40_0000);
+        put_u64(&mut data, 96, 0x200);
+        put_u64(&mut data, 104, 0x200);
+        // PT_DYNAMIC: file offset 0x200, filesz 64.
+        put_u32(&mut data, 120, 2);
+        put_u32(&mut data, 124, 6);
+        put_u64(&mut data, 128, 0x200);
+        put_u64(&mut data, 136, 0x40_0000);
+        put_u64(&mut data, 152, 64);
+        put_u64(&mut data, 160, 64);
+        // Dynamic table: DT_STRTAB, DT_STRSZ, DT_NEEDED, DT_NULL.
+        put_u64(&mut data, 0x200, 5);
+        put_u64(&mut data, 0x208, 0x40_0040);
+        put_u64(&mut data, 0x210, 10);
+        put_u64(&mut data, 0x218, 11);
+        put_u64(&mut data, 0x220, 1);
+        put_u64(&mut data, 0x228, 1);
+        data[0x240..0x24b].copy_from_slice(b"\0libm.so.6\0");
+
+        let f = parse_elf(&data).expect("section-less ELF must parse");
+        assert_eq!(f.format, "ELF");
+        assert!(f.sections.is_empty());
+        assert!(f.imports.contains(&ImportEntry::ElfNeededLib(b"libm.so.6".to_vec())));
+    }
+
+    #[test]
+    fn elf_extended_section_numbering_is_honoured() {
+        let mut data = vec![0u8; 0x300];
+        init_elf64(&mut data, 0, 64, 0, 0, 64, 0, 0xffff);
+        // Section 0 carries the real count (3) in sh_size and shstrndx (1) in sh_link.
+        write_shdr64(&mut data, 64, 0, 0, 0, 0, 3, 1, 0);
+        write_shdr64(&mut data, 128, 0, 3, 0, 0x200, 7, 0, 0);
+        write_shdr64(&mut data, 192, 1, 1, 6, 0x220, 0x10, 0, 0);
+        data[0x200..0x207].copy_from_slice(b"\0.text\0");
+        let f = parse_elf(&data).expect("extended numbering must parse");
+        assert_eq!(f.sections.len(), 1);
+        assert_eq!(f.sections[0].name, b".text");
+        assert_eq!(f.sections[0].flags, 6);
+        assert_eq!(f.sections[0].vsize, 0x10);
+        assert_eq!(f.sections[0].rsize, 0x10);
+    }
+
+    #[test]
+    fn language_detection_tie_break_and_markers() {
+        let mut gcc = findings();
+        gcc.comments.insert(b"GCC: (GNU) 13.2.0".to_vec());
+        assert_eq!(detect_language(&gcc), "C++", "explicit tie-break prefers C++ over C");
+
+        assert!(contains_go_version("go1.21"));
+        assert!(contains_go_version("prefix go1.9 suffix"));
+        assert!(!contains_go_version("go1. is not a version"));
+        assert!(!contains_go_version("golang"));
+
+        // rdata "clang" must award C and C++ equally: libc.so.6 gives C +5,
+        // so C must now win (previously only C++ received the rdata points).
+        let mut sym = findings();
+        sym.comments.insert(b"clang version 18.1.8".to_vec());
+        sym.rdata_strings.insert("clang version 18.1.8".to_string());
+        sym.imports.insert(ImportEntry::ElfNeededLib(b"libc.so.6".to_vec()));
+        assert_eq!(detect_language(&sym), "C");
     }
 }
