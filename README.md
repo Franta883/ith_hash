@@ -1,10 +1,9 @@
 # ith_hash
 
-> Version: v3.7.0
+> current version: v3.8.0
+A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus six additional engines: a parallel Merkle-tree root engine, an algebraic ring-sponge lattice hash, a CTPS fuzzy-signature tool with directory/manifest search, a PE/ELF structural report, a byte-statistics entropy report, and CM-KDFv2, a parallel memory-hard key-derivation function. The first five also ship as standalone executables; CM-KDFv2 is reached through `/kdf` and the interactive UI.
 
-A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus six additional engines: a parallel Merkle-tree root engine, a spectral-entropy lattice fingerprint, a CTPS fuzzy-signature tool with directory/manifest search, a PE/ELF structural report, a byte-statistics entropy report, and CM-KDFv2, a parallel memory-hard key-derivation function. The first five also ship as standalone executables; CM-KDFv2 is reached through `/kdf` and the interactive UI.
-
-> Scope note: only the default engine is a general-purpose cryptographic hash, and CM-KDFv2 is the only key-derivation construction. `/spectral` and `/fuzzy` are similarity fingerprints and are intentionally not collision resistant; `/entropy` is a statistical description, not a hash or a cryptographic randomness test. See [Security notes](#security-notes).
+> Scope note: the default engine is the vetted cryptographic hash, and CM-KDFv2 is the only key-derivation construction. The rewritten `/spectral` ring-sponge is a custom experimental hash that has not had external cryptanalysis; `/fuzzy` is a similarity fingerprint and is intentionally not collision resistant; `/entropy` is a statistical description, not a hash or a cryptographic randomness test. See [Security notes](#security-notes).
 
 ## What's new
 
@@ -13,7 +12,7 @@ A single-crate, dependency-free hashing toolkit for Windows consoles (it also bu
 - **Fuzzy similarity hunting.** `/fuzzy /search <target_hash> <dir_or_manifest>` hashes every regular file in a directory tree (or reads one CTPS hash per manifest line) and ranks every result above 50% similarity. Directory scanning skips symlinks and special files and never follows links.
 - **CM-KDFv2.** `/kdf` adds a parallel memory-hard key-derivation function: 1024-byte blocks, p memory lanes, four slice barriers per pass, a 512-bit seed, and a feedback-hash output stage. Defaults are t=3, m=65536 blocks (64 MiB), p=4, and a 32-byte OKM.
 - **Full-screen `/ui`.** The current console can host file, folder, Merkle, and entropy forms, plus a dedicated CM-KDFv2 form with its own cost parameters. The file modes share the 16-colour/custom accent picker and the filesystem browser; CM-KDFv2 uses the same colour picker. Redirected consoles get the equivalent line menu.
-- **Harder diffusion checks.** Exhaustive single-bit sweeps now cover all 1600 state bits of the sponge and tree permutations and all 1024 state bits of the spectral permutation, with additional hash-level avalanche checks for both profiles. The spectral NTT uses the primitive 64th root of unity, `2^39`.
+- **Rewritten spectral engine.** `/spectral` is now an algebraic ring-sponge over `R_12289[X]/(X^512+1)` with a 5-polynomial state, a 1024-bit rate, 16 rounds of an `x^5` S-box and NTT-domain Cauchy-MDS mixing, and the primitive 1024-th root of unity `49`. It is a custom experimental construction, not externally cryptanalysed; the old entropy-driven Goldilocks fingerprint has been replaced.
 - **Hardened command lines.** Every single-target engine takes exactly one positional path; extra arguments are rejected with a message showing the quoted form instead of being joined into a different filename. `--` ends flag parsing everywhere, quotes are no longer stripped from argument text, and `/fuzzy /compare` validates both hashes instead of reporting malformed input as a mismatch. See [Path arguments](#path-arguments).
 - **Documentation rebuilt.** This README now matches the code: the default engine is documented as a genuine Keccak-f[1600] sponge with the real rate/capacity values, and the spectral, fuzzy, tree, entropy, and CM-KDFv2 designs are described for what they are.
 
@@ -23,7 +22,7 @@ A single-crate, dependency-free hashing toolkit for Windows consoles (it also bu
 | :--- | :--- | :--- | :--- |
 | Sponge XOF (default) | _(none)_ / `ith_hash` | 64..1,048,576 hex chars (default 128 = 512 bits) | file hashing, directory manifests, Merkle roots, `/check` |
 | Merkle tree | `/tree` / `ith_tree` | 64 hex chars (256-bit root) | Merkle root over 1 MiB leaves, built in parallel |
-| Spectral lattice | `/spectral` / `ith_spectral` | 128 hex chars + 256 hex chars | similarity fingerprint (rigid root + fuzzy mask) |
+| Spectral ring-sponge | `/spectral` / `ith_spectral` | even hex, default 128 hex chars | experimental algebraic ring-sponge cryptographic hash |
 | CTPS fuzzy | `/fuzzy` / `ith_fuzzy` | up to 64-char signature segments | similarity signature, `/compare`, `/search` |
 | Metadata | `/metadata` / `ith_metadata` | text report + structural SHA-256 | PE/ELF structure summary |
 | Entropy | `/entropy` / `ith_entropy` | text report (no digest) | Shannon entropy, byte histogram, chi-square |
@@ -46,7 +45,7 @@ Six binaries are produced in `target\release\`:
 ```text
 ith_hash.exe       main entry point (default sponge engine + merged engines + /kdf)
 ith_tree.exe       standalone Merkle tree engine
-ith_spectral.exe   standalone spectral-entropy engine
+ith_spectral.exe   standalone algebraic ring-sponge hasher
 ith_metadata.exe   standalone PE/ELF report
 ith_fuzzy.exe      standalone CTPS fuzzy hash / compare / search
 ith_entropy.exe    standalone Shannon entropy / histogram / chi-square report
@@ -124,7 +123,7 @@ Flags are matched case-insensitively and also accept `--flag` and `-flag` spelli
 ```text
 ith_hash [flags] [--] <file_path> [output_length]
 ith_hash /tree [/boostc] [--] <file_path>
-ith_hash /spectral [--] <file_path>
+ith_hash /spectral [/len:<N>] [--] <file_path>
 ith_hash /fuzzy [--] <file_path>
 ith_hash /entropy [--] <file_path>
 ```
@@ -141,7 +140,7 @@ ith_hash /entropy [--] <file_path>
 | `/paranoid` (default) | 64 bits (8 B) | 1536 bits | 8 B | `0x06` | Maximum capacity, slowest absorption. |
 | `/standard` | 576 bits (72 B) | 1024 bits | 72 B | `0x0A` | Faster, capacity still above the 1024-bit floor. |
 
-Both profiles run the same 24-round Keccak-f[1600] permutation; they differ in rate and domain tag. Digests are project-defined sponge outputs and are not SHA-3 digests.
+Both profiles run the same 24-round Keccak-f[1600] permutation; they differ in rate and domain tag. Digests are project-defined sponge outputs and are not SHA-3 digests. At the default 128-hex output both profiles share the same generic security bound (about 2^256 collision and 2^512 preimage); `/standard` is roughly 8x faster, and `/paranoid` only adds capacity margin for outputs longer than 520 bits.
 
 ### Verification (`/check`)
 
@@ -201,34 +200,26 @@ ith_hash /kdf [/t:<N>] [/m:<blocks>] [/p:<N>] [/len:<bytes>] [/raw] [--] <passwo
 ### `/tree` - parallel Merkle root
 
 ```text
-ith_hash /tree [/boostc] [--] <file_path>
-ith_tree [/boostc] [--] <file_path>
+ith_hash /tree [--] <file_path>
+ith_tree [--] <file_path>
 ```
 
 - Returns a 64-hex (256-bit) Merkle root over 1 MiB leaves. Leaves are hashed in parallel with up to 32 workers.
 - The tree is built pairwise; an unpaired node is hashed with a dedicated odd-node domain. The final root binds the total input size and chunk count.
-- Default sponge parameters: 1024-bit capacity, 576-bit rate. `/boostc` raises the capacity to 1536 bits and lowers the rate to 64 bits.
-- The permutation is a project-defined 24-round 1600-bit ARX construction. It is Keccak-shaped but not Keccak-f: its chi layer is a flat 25-cycle and its iota layer XORs a per-lane constant into every lane. See [Security notes](#security-notes).
+- Sponge parameters: 1024-bit capacity, 576-bit rate. `/boostc` is still accepted for compatibility but ignored: for a 256-bit digest `c = 1024` already exceeds every security bound, so raising the capacity to 1536 bits (64-bit rate) only costs ~9x the permutations.
+- The permutation is the standard 24-round Keccak-f[1600] (theta/rho/pi/chi/iota with the FIPS 202 round constants), the same primitive as the default engine. Tree roots changed when the earlier project-defined 25-lane chi/iota variant was replaced.
 
-### `/spectral` - spectral-entropy lattice fingerprint
-
-```text
-ith_hash /spectral [--] <file_path>
-ith_spectral [--] <file_path>
-```
-
-Output:
+### `/spectral` - algebraic ring-sponge hash
 
 ```text
-=== Binary State Analysis: <path> ===
-Rigid Root (64B) : <128 hex chars>
-Fuzzy Mask (128B): <256 hex chars>
+ith_hash /spectral [/len:<N>] [--] <file_path>
+ith_spectral [/len:<N>] [--] <file_path>
 ```
 
-- 1024-bit state (16 x u64), 12 rounds of a custom ARX permutation.
-- Entropy-driven chunking between 64 and 2048 bytes; each chunk is projected through an NTT over the Goldilocks field `Q = 2^64 - 2^32 + 1 = 0xFFFF_FFFF_0000_0001`, with `N = 64` and the primitive 64th root of unity `omega = 2^39`.
-- Sponge framing: 512-bit rate, 512-bit capacity.
-- The rigid root is order-sensitive. The fuzzy mask is a thermometer-coded entropy vector intended for near-duplicate correlation. This engine is a similarity fingerprint, **not** a collision-resistant hash; see [Security notes](#security-notes).
+- State: five polynomials in `R_12289[X]/(X^512 + 1)`, two rate polynomials and three capacity polynomials; 1024-bit rate (128-byte blocks); effective capacity above 20,866 bits.
+- Permutation: 16 full rounds of NTT-domain 5x5 Cauchy MDS mixing, dense round constants, coordinate-wise `x^5 mod 12289` (bijective), and negacyclic lane shifts, plus a closing MDS mix. Padding is `pad10*1`.
+- Output: hexadecimal digest, default 128 hex chars (512 bits); `/len:<N>` accepts an even length from 64 up to 2,097,152 hex chars. The hash API rejects zero-length outputs and caps output at 1 MiB.
+- **Experimental.** This is a custom construction that has not had external cryptanalysis; its 16 rounds and low-degree S-box have no published security proof. Use the default engine for integrity protection; see [Security notes](#security-notes).
 
 ### `/fuzzy` - CTPS similarity signature
 
@@ -236,12 +227,12 @@ Fuzzy Mask (128B): <256 hex chars>
 ith_hash /fuzzy [--] <file_path>
 ith_fuzzy [--] <file_path>
 ith_hash /fuzzy /compare <hash_1> <hash_2>
-ith_hash /fuzzy /search <target_hash> <directory_or_manifest>
+ith_hash /fuzzy /search <target_hash> [--] <directory_or_manifest>
 ```
 
-- A signature is five colon-separated fields: `b:sig_b:sig_2b:entropy_b:entropy_2b`, for example `4:uSo3:K:2240:5`. Each signature and entropy segment is capped at 64 characters.
-- Chunk boundaries come from a gear-hash rolling window; each chunk contributes an FNV-folded base64 character and a 4-bit entropy nibble.
-- `/compare` takes exactly two hashes and validates both **before** scoring: `b` must be a power of two of at least 4, both signature segments must be 1-64 base64 characters, and the optional entropy segments must be at most 64 hex characters. Malformed input exits `1` with the offending argument named; it is never reported as `0.00% [MISMATCH]`. Scoring then normalizes a capped Levenshtein distance over the signatures and, when the two chunk scales match (or are exactly a factor of two apart), blends 80% signature similarity with 20% entropy similarity. It prints a percentage and `[MATCH]` above 50%, `[MISMATCH]` otherwise.
+- A signature is colon-separated: `b:sig_b:sig_2b[:entropy_b[:entropy_2b]]`, for example `4:uSo3:K:2240:5`. Each signature and entropy segment is capped at 64 characters; 3-, 4- and 5-part hashes are accepted, and the entropy segments are optional. `b` is a power of two of at least 4 and grows up to 2^32 for very large files.
+- Chunk boundaries come from a gear-hash rolling window. A cut needs at least `b` bytes, a chunk is force-cut at `8b`, and triggers are suppressed during runs of 64 identical bytes (where the Gear hash reaches a fixed point); this keeps constant runs from collapsing into one chunk or cutting every step. Each chunk contributes an FNV-folded base64 character and a 4-bit entropy nibble.
+- `/compare` takes exactly two hashes and validates both **before** scoring: `b` must be a power of two of at least 4, both signature segments must be 1-64 base64 characters, and the optional entropy segments must be at most 64 hex characters. Malformed input exits `1` with the offending argument named; it is never reported as `0.00% [MISMATCH]`. Scoring normalizes a capped Levenshtein distance over the signatures, requires a shared contiguous run (7 characters for long signatures, proportionally shorter for short ones), and takes the better of the two resolutions when both hashes share the same `b`. Entropy similarity scales the signature score (`sig * (0.8 + 0.2 * ent)`) rather than adding a fixed 20% floor, so unrelated high-entropy files score near zero. It prints a percentage and `[MATCH]` above 50%, `[MISMATCH]` otherwise.
 - `/search` ranks every candidate strictly above 50% similarity, highest first. A directory source is scanned recursively; only regular files are hashed, symlinks and special files are skipped, the root itself may not be a symlink, and traversal stops at depth 64. Each match prints its score, path (or manifest label), and the opaque CTPS hash. Ties are resolved by label and hash, so output is deterministic.
 - A manifest source is a UTF-8 text file with one CTPS hash per line. A line may contain only the hash, `hash [path or label]`, or `[path or label] hash`; blank lines and lines starting with `#` are ignored. Labels may contain spaces and are printed as-is (terminal control characters are escaped). Malformed lines are counted and skipped; the command fails if the target or manifest structure is invalid. Manifests are capped at 64 MiB and lines at 1 MiB.
 - Directory scanning is I/O-bound and intentionally simple: there is no size cap per file and no progress display. It is a hunting aid, not an index.
@@ -287,8 +278,9 @@ In `mode entropy`, `profile` and `len` are ignored and `run` analyzes the single
 ## Security notes
 
 - **Default engine.** A genuine Keccak-f[1600] sponge: 24 rounds of standard theta/rho/pi/chi/iota, 1600-bit state, pad10*1 framing, and domain-separated object types (file data, directory root, and Merkle node variants). The permutation and sponge are checked against an independent reference implementation. The XOF is a prefix stream: squeezing more output never changes an earlier prefix. The construction is not NIST SHA-3 compatible: rates, domains, and padding parameters differ.
-- **Tree engine.** Uses its own 24-round permutation, which deviates from Keccak-f in the chi and iota layers. It is bijective and reaches full avalanche (covered by the test suite), but it is a project-defined primitive rather than a standard one. Treat tree roots as project-specific values.
-- **Spectral and fuzzy engines.** Both are intentionally lossy similarity fingerprints. The spectral engine is explicitly not collision resistant. Neither is suitable for integrity protection, signatures, commitments, password storage, or key derivation.
+- **Tree engine.** Uses the standard 24-round Keccak-f[1600] permutation (the same primitive as the default engine) with the 1024-bit-capacity sponge, domain-separated leaves/nodes/root, and a parallel 1 MiB-chunk Merkle construction. Tree roots are project-specific values because of the domain tags and padding, not because of a custom permutation.
+- **Spectral engine.** A custom experimental algebraic ring-sponge over `R_12289[X]/(X^512+1)`. It aims to be a cryptographic hash (512-bit default output, >20,866-bit capacity) but has not had external cryptanalysis, so treat it as experimental and prefer the default sponge XOF engine for integrity protection, signatures, commitments, password storage, or key derivation.
+- **Fuzzy engine.** A lossy similarity fingerprint, not collision resistant and not suitable for integrity protection, signatures, commitments, password storage, or key derivation.
 - **Entropy engine.** `/entropy` is a descriptive byte-frequency report, not a cryptographic randomness test. It measures Shannon entropy, a 256-bin chi-square statistic, and a heuristic histogram-shape score; it does not test for predictability, compression, or structural patterns across byte positions, and an adversary can shape a file to produce any desired score. The score is suppressed for inputs below 1,280 bytes because the chi-square approximation is unreliable there. Do not use it to certify keys, cryptographic outputs, or password strength.
 - **Metadata engine.** The structural SHA-256 covers parsed fields, not raw bytes; it is a clustering aid, not a file-integrity check.
 - **CM-KDFv2.** A project-defined memory-hard construction, not Argon2, scrypt, PBKDF2, or a standardized KDF, and it has not had third-party cryptanalysis. Its sponge is the default engine's Keccak-f[1600] permutation with the standard profile and KDF-only domains; the surrounding lane schedule, `Phi` compression, and feedback output chain are specified in this repository. Use a fresh random salt per derivation, treat the OKM as secret key material, and prefer the full-screen UI for passphrases: command-line arguments are visible in process listings and shell history, and the line menu echoes typed input. The implementation wipes its lane memory and uses zeroizing buffers for the CLI's KDF inputs and OKM hex, but no userspace program can guarantee removal from OS buffers, crash dumps, or swap. For production password storage, use a reviewed password-hashing scheme.
@@ -302,16 +294,18 @@ cargo test
 cargo clippy
 ```
 
-The test suite contains 164 tests across the six test binaries. Highlights:
+The test suite contains 180 tests across the six test binaries. Highlights:
 
 - Keccak-f permutation and padded-stream known-answer tests against independent Python reference implementations, including cross-profile and cross-domain separation.
 - Streaming absorption equals one-shot hashing; XOF squeezing is a true prefix stream; absorbing after squeezing is rejected.
 - Avalanche checks: every single-bit input flip reaches the 650..=950 band of the 1600-bit state after 24 rounds, and single-bit message flips change about half of the output bits for both profiles.
 - Differential/avalanche guards for the tree and spectral permutations.
-- NTT field-arithmetic identities, direct-DFT equivalence, linearity, and bijectivity on the Goldilocks field.
+- Ring-sponge checks: field arithmetic and `x^5` bijectivity over `Z_12289`, negacyclic NTT/schoolbook equivalence, permutation invertibility/bijectivity, output-length bounds, streaming equivalence, and domain separation.
 - CM-KDFv2 known-answer vectors, parameter binding, output-length boundaries, input validation, and an independent single-lane reference schedule compared with the parallel implementation.
 - CLI argument handling: one positional path per target with extra arguments rejected, `--` honoured, quotes left intact, and `/fuzzy /compare` rejecting malformed, empty, or oversized signature segments.
 - PE/ELF parser round-trips and hostile-prefix handling, CTPS signature invariants, fuzzy directory/manifest search ranking and threshold filtering, entropy/chi-square identities, sample-size-normalized effect scoring, small-sample handling, thermometer-level mask validation, path sanitization, and CLI length validation.
+
+`analysis/stage1/verify_fixes.py` re-checks the CLI contracts above and the known-answer digests end to end against the built binaries.
 
 ## Repository layout
 
@@ -321,7 +315,7 @@ src/ith_ui.rs            full-screen console form (compiled into ith_hash only)
 src/ith_kdf.rs           CM-KDFv2 engine (compiled into ith_hash only)
 src/Bin/ith_hash.rs      default engine + merged-engine dispatch
 src/Bin/ith_tree.rs      Merkle tree engine
-src/Bin/ith_spectral.rs  spectral-entropy lattice engine
+src/Bin/ith_spectral.rs  algebraic ring-sponge hasher
 src/Bin/ith_fuzzy.rs     CTPS fuzzy hashing engine (+ /compare, /search)
 src/Bin/ith_entropy.rs   Shannon entropy / histogram / chi-square engine
 src/Bin/ith_metadata.rs  PE/ELF structural report
