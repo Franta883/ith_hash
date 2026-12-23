@@ -1,6 +1,7 @@
 # ith_hash
 
 > current version: v3.8.0
+
 A single-crate, dependency-free hashing toolkit for Windows consoles (it also builds on Linux and macOS). The toolkit ships one front-end binary, `ith_hash`, whose default engine is a Keccak-f[1600] sponge XOF, plus six additional engines: a parallel Merkle-tree root engine, an algebraic ring-sponge lattice hash, a CTPS fuzzy-signature tool with directory/manifest search, a PE/ELF structural report, a byte-statistics entropy report, and CM-KDFv2, a parallel memory-hard key-derivation function. The first five also ship as standalone executables; CM-KDFv2 is reached through `/kdf` and the interactive UI.
 
 > Scope note: the default engine is the vetted cryptographic hash, and CM-KDFv2 is the only key-derivation construction. The rewritten `/spectral` ring-sponge is a custom experimental hash that has not had external cryptanalysis; `/fuzzy` is a similarity fingerprint and is intentionally not collision resistant; `/entropy` is a statistical description, not a hash or a cryptographic randomness test. See [Security notes](#security-notes).
